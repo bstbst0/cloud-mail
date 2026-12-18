@@ -17,6 +17,10 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -83,6 +87,22 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                     }
                 }
                 if (state.sending || state.preparingAttachments) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (state.notificationWaiting) {
+                    Surface(color = MaterialTheme.colorScheme.primaryContainer) {
+                        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text("New mail will open when you close this draft.",
+                                modifier = Modifier.weight(1f).padding(vertical = 8.dp).semantics {
+                                    liveRegion = LiveRegionMode.Polite
+                                }, style = MaterialTheme.typography.bodyMedium)
+                            TextButton(onClick = vm::dismissNotification, modifier = Modifier.semantics {
+                                contentDescription = "Cancel opening new mail"
+                            }) {
+                                Text("Cancel")
+                            }
+                        }
+                    }
+                }
                 HorizontalDivider()
                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (draft.operationId != null || draft.sendStatus == "failed") {

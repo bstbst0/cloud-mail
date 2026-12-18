@@ -41,6 +41,7 @@ data class AppState(
     val search: MailSearch? = null, val nextSearchPage: String? = null, val searchProblem: String? = null,
     val drafts: List<Draft> = emptyList(), val composer: Draft? = null, val sending: Boolean = false, val sendStatus: String? = null,
     val confirmedSends: Int = 0,
+    val notificationWaiting: Boolean = false,
     val syncDrafts: Boolean = false, val syncingDrafts: Boolean = false, val draftSyncError: String? = null,
     val linkedDrafts: Set<String> = emptySet(), val syncedDrafts: Set<String> = emptySet(),
     val preparingAttachments: Boolean = false, val forwardLimitError: String? = null,
