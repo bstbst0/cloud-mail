@@ -78,11 +78,11 @@ class MailStore(private val platform: PlatformServices) {
         return MailJson.decodeFromString<T>(platform.decrypt(bytes).decodeToString())
     }
 
-    private inline fun <reified T> one(partition: String, kind: String, id: String): T? {
+    private inline fun <reified T> one(kind: String, id: String): T? {
+        val partition = owner
         val row = db.cacheQueries.entry(WINDOW_BYTES, partition, kind, id).executeAsOneOrNull() ?: return null
         return decode(partition, kind, id, row.byteCount, row.payload)
     }
-    private inline fun <reified T> one(kind: String, id: String): T? = one(owner, kind, id)
 
     // A nested slice query must use the same connection and snapshot as the outer cursor.
     private inline fun <reified T : Any> forEachEntry(
@@ -250,47 +250,29 @@ class MailStore(private val platform: PlatformServices) {
         val revokedIds = mutableSetOf<Long>()
         val inserted = mutableListOf<Long>()
 
-        fun dropPending(id: Long) {
-            queued[id].orEmpty().forEach { dropAction(it) }
-        }
         fun revoke(id: Long) {
-            if (revokedIds.add(id)) dropPending(id)
+            if (revokedIds.add(id)) queued[id].orEmpty().forEach { dropAction(it) }
         }
         fun incomingRevoked(remote: Message, cached: Message?) =
             (cached != null && cached.accountId !in allowedAccounts) ||
+                (cached != null && remote.accountId != 0L && remote.accountId != cached.accountId) ||
                 (remote.accountId !in allowedAccounts &&
                     (remote.accountId != 0L || cached?.accountId !in allowedAccounts))
 
-        // Move only rows needed by this reset aside inside the same transaction. The
-        // full clear below then stays one SQL statement, while cached inline HTML can
-        // still be inspected and discarded one row at a time.
-        val staging = if (page.reset) owner + "\u0001merge-" + platform.randomId() else null
-        if (staging != null) {
-            pageIds.forEach { db.cacheQueries.stashMessage(staging, owner, it.toString()) }
-        }
-
+        // A reset drops every row outside this page. Only pending operations
+        // need their previous ownership checked before those rows disappear.
         if (ownershipChanged) {
-            if (page.reset) {
-                // Reset deletes every other row anyway; only queued intentions still
-                // need the ownership stored in those rows.
-                (queued.keys - pageIds).forEach { id ->
-                    if ((message(id)?.accountId ?: 0L) !in allowedAccounts) revoke(id)
-                }
-            } else {
-                // Page rows are decrypted once while being applied below. Inspect every
-                // other cached row separately so large HTML is never retained page-wide.
-                messageIds().forEach { id ->
-                    if (id !in pageIds) {
-                        val cached = message(id)
-                        if (cached != null && cached.accountId !in allowedAccounts) {
-                            revoke(id)
-                            db.cacheQueries.remove(owner, "message", id.toString())
-                        }
-                    }
-                }
+            val checkIds = if (page.reset) queued.keys else messageIds()
+            for (id in checkIds) {
+                if (id !in pageIds && message(id)?.accountId !in allowedAccounts) revoke(id)
             }
         }
-        if (page.reset) db.cacheQueries.clearKind(owner, "message")
+        if (page.reset || revokedIds.isNotEmpty()) {
+            val removed = if (page.reset) messageIds() - pageIds else revokedIds
+            // Keep the matching rows in place until they are replaced below.
+            // Limit bind parameters for older Android SQLite versions.
+            for (ids in removed.chunked(400)) db.cacheQueries.removeMessages(owner, ids.map { it.toString() })
+        }
 
         if (priorAccounts.toSet() != page.accounts.toSet()) {
             db.cacheQueries.clearKind(owner, "account")
@@ -306,7 +288,7 @@ class MailStore(private val platform: PlatformServices) {
         }
 
         fun applyPageMessage(remote: Message) {
-            val cached = if (staging != null) one<Message>(staging, "message", remote.id.toString()) else message(remote.id)
+            val cached = message(remote.id)
             if (incomingRevoked(remote, cached)) revoke(remote.id)
             // Tombstones never receive optimistic overlays or retain mail content.
             // An ordinary deletion keeps only its still-authorized local account
@@ -316,7 +298,7 @@ class MailStore(private val platform: PlatformServices) {
                 put("message", remote.id.toString(), tombstone)
                 changes?.add(tombstone)
             } else {
-                val reusable = cached?.takeIf { it.accountId in allowedAccounts }
+                val reusable = cached?.takeIf { it.accountId == remote.accountId }
                 var merged = if (reusable != null && reusable.cachedHtmlSource == remote.html && reusable.cachedHtmlSource.isNotEmpty()) {
                     remote.copy(html = reusable.html, cachedHtmlSource = reusable.cachedHtmlSource)
                 } else remote
@@ -327,7 +309,6 @@ class MailStore(private val platform: PlatformServices) {
             }
         }
         page.messages.forEach(::applyPageMessage)
-        if (staging != null) db.cacheQueries.clearKind(staging, "message")
 
         if (page.reset || revokedIds.isNotEmpty() || page.messages.isNotEmpty()) markChanged(prior, changes, page.reset)
         put("cursor", "cursor", page.cursor)

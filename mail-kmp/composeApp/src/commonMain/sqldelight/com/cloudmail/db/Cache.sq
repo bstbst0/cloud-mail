@@ -43,9 +43,8 @@ INSERT OR REPLACE INTO encrypted_entry(owner, kind, id, payload) VALUES (?, ?, ?
 -- An opaque invalidation token shared by foreground and background SQLite connections.
 markMailboxChanged:
 INSERT OR REPLACE INTO encrypted_entry(owner, kind, id, payload) VALUES (?, 'revision', 'mail', randomblob(16));
-stashMessage:
-UPDATE encrypted_entry SET owner = :staging
-WHERE owner = :owner AND kind = 'message' AND id = :id;
+removeMessages:
+DELETE FROM encrypted_entry WHERE owner = :owner AND kind = 'message' AND id IN :ids;
 
 previewRevision:
 SELECT payload FROM encrypted_entry WHERE owner = ? AND kind = 'revision' AND id = 'preview-v1';

@@ -109,6 +109,21 @@ class MailboxPreviewsTest {
         assertTrue(reads in 1..14)
     }
 
+    @Test fun resetDropsStalePagesAndNeverTransfersInlineContentOrActionsBetweenAddresses() = exercise {
+        val store = open()
+        seed(store)
+        val prior = original.first().copy(html = "Private hydrated body", cachedHtmlSource = "cid:source")
+        store.saveMessage(prior)
+        store.queue(PendingAction("old-star", prior.id, "star", true), prior)
+        val replacement = Message(prior.id, 1, subject = "New recipient", html = "cid:source")
+        store.merge(SyncPage(listOf(replacement), accounts, "new", false, reset = true))
+        val reader = open()
+        assertTrue(reader.pending().isEmpty())
+        assertEquals(replacement, reader.message(prior.id))
+        assertEquals(mapOf(prior.id to replacement.summary()), reader.mailbox())
+        assertEquals(setOf(prior.id), reader.messageIds())
+    }
+
     @Test fun concurrentResetDuringDecryptionAndLogoutDuringBackfillCannotRepublishMail() = exercise {
         val writer = open()
         seed(writer)

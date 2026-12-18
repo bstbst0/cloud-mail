@@ -49,6 +49,25 @@ class LargeCacheTest : InstrumentationTestCase() {
         check(cache.cursor() == "two")
     }
 
+    fun testExpandedTombstonePageReleasesHydratedBodies() = withCache { cache ->
+        val accounts = listOf(Account(1, "reader@example.invalid"))
+        val html = "data:image/png;base64," + "QUJD".repeat(786_432)
+        val ids = (1L..90L).toList()
+        ids.chunked(5).forEachIndexed { index, batch ->
+            val rows = batch.map { Message(it, 1, html = html, cachedHtmlSource = "cid:image") }
+            cache.merge(SyncPage(rows, accounts, "seed-$index", index < 17, reset = index == 0))
+        }
+        check(cache.mailbox().size == ids.size)
+        val removed = ids.map { Message(it, 0, deleted = true) }
+        cache.merge(SyncPage(removed, accounts, "deleted", false))
+        check(cache.cursor() == "deleted")
+        val expected = ids.associateWith { Message(it, 1, deleted = true) }
+        check(cache.mailbox() == expected)
+        cache.invalidate()
+        check(cache.mailbox() == expected)
+        for (id in ids) check(cache.message(id) == expected[id])
+    }
+
     fun testSyncCanCommitWhileMailboxPreviewsDecrypt() = withCache { writer ->
         val accounts = listOf(Account(1, "reader@example.invalid"))
         val before = (1L..130L).map { Message(it, 1, subject = "Original $it") }
