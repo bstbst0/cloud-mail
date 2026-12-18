@@ -88,6 +88,15 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
     val scope = rememberCoroutineScope()
     val snackbars = remember { SnackbarHostState() }
     LaunchedEffect(state.sendStatus) { if (state.sendStatus == "sent") snackbars.showSnackbar("Message sent") }
+    LaunchedEffect(state.confirmedSends, state.composer == null) {
+        val count = state.confirmedSends
+        if (count > 0 && state.composer == null) {
+            val message = if (count == 1) "Confirmed that your earlier message was sent"
+                else "Confirmed that $count earlier messages were sent"
+            snackbars.showSnackbar(message, duration = SnackbarDuration.Long)
+            vm.dismissDeliveryConfirmation()
+        }
+    }
     val workspaceFocus = remember { FocusRequester() }
     val mailboxList = key(state.folder, state.selectedAccountId, state.search) { rememberLazyListState() }
     var showSearch by remember { mutableStateOf(false) }

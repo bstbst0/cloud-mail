@@ -32,14 +32,15 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     private var draftSyncJob: Job? = null
     private var draftTimer: Job? = null
     private var draftSyncRequested = false
-    private var checkRestoredSends = false
+    // Capture IDs once on a restored session. A refresh during an active check must not start a second one.
+    private var restoredSends: List<String>? = emptyList()
     init {
         val server = platform.secret("server") ?: platform.defaultServerUrl
         val session = platform.secret("session")?.let { runCatching { MailJson.decodeFromString<Session>(it) }.getOrNull() }
         val validServer = runCatching { ApiClient.validatedServer(server, platform.allowLocalHttp) }.isSuccess
         if (session != null && validServer && !sessionExpired(session)) {
             attach(server, session)
-            checkRestoredSends = true
+            restoredSends = null
             publishCache()
             refresh()
         } else {
@@ -189,17 +190,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                     publishCacheNow()
                     if (!initial) platform.notifyMail(arrived)
                     _state.update { it.copy(loading = false, offline = false) }
-                    if (checkRestoredSends) {
-                        checkRestoredSends = false
-                        val restored = _state.value.drafts.mapNotNull { it.operationId }
-                        if (restored.isNotEmpty()) sessionScope.launch {
-                            try {
-                                reconcileSends(restored)
-                            } catch (error: Exception) {
-                                report(error, preserveBusy = true)
-                            }
-                        }
-                    }
+                    resumeDeliveryChecks()
                     syncDraftsNow()
                 } catch (error: Throwable) {
                     currentCoroutineContext().ensureActive()
@@ -557,7 +548,23 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
 
     private enum class SendRecovery { Check, Retry, Release }
 
-    // After the first successful refresh, check existing operations without resubmitting mail.
+    private fun resumeDeliveryChecks() {
+        val pending = restoredSends ?: _state.value.drafts.mapNotNull { it.operationId }
+        restoredSends = emptyList()
+        if (pending.isEmpty()) return
+        sessionScope.launch {
+            try {
+                reconcileSends(pending)
+            } catch (error: Exception) {
+                report(error, preserveBusy = true)
+            }
+        }
+    }
+
+    fun dismissDeliveryConfirmation() {
+        _state.update { it.copy(confirmedSends = 0) }
+    }
+
     private suspend fun reconcileSends(restored: List<String>) {
         for ((position, id) in restored.withIndex()) {
             if (position > 0 && position % 12 == 0) delay(15_000)
@@ -566,21 +573,28 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
             val updated = try {
                 deliveryUpdate(draft, repository.sendStatus(id))
             } catch (error: MailException) {
-                when (error.code) {
-                    404 -> if (draft.serverUncertain) continue else draft.copy(sendStatus = "missing")
-                    401 -> { report(error, preserveBusy = true); return }
-                    0, 429 -> return
+                currentCoroutineContext().ensureActive()
+                when {
+                    error.code == 404 -> if (draft.serverUncertain) continue else draft.copy(sendStatus = "missing")
+                    error.code == 401 -> throw error
+                    error.transient -> {
+                        restoredSends = restored.drop(position)
+                        throw error
+                    }
                     else -> continue
                 }
             }
             if (updated == draft) continue
             currentCoroutineContext().ensureActive()
-            withContext(store.dispatcher) {
+            val changed = withContext(store.dispatcher) {
                 store.draftTransaction {
-                    if (draft.id == _state.value.composer?.id || store.draft(draft.id) != draft) return@draftTransaction
+                    if (draft.id == _state.value.composer?.id || store.draft(draft.id) != draft) return@draftTransaction false
                     if (updated == null) store.deleteDraft(draft.id) else store.writeDraft(updated)
+                    true
                 }
             }
+            if (!changed) continue
+            if (updated == null) _state.update { it.copy(confirmedSends = it.confirmedSends + 1) }
             publishCacheNow()
         }
     }
@@ -717,7 +731,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         // Keep the old partition fixed until cancelled background SQL completes.
         // The next login joins that session job before changing the owner.
         store.invalidate(); api = null
-        checkRestoredSends = false
+        restoredSends = emptyList()
         _state.value = AppState(serverUrl = platform.secret("server") ?: platform.defaultServerUrl, secureStorage = platform.persistentSecureStorage, error = error)
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             withContext(NonCancellable) { repository.clearOwnerIf(owner) { generation == authenticationGeneration || store.owner != owner } }
