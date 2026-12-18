@@ -108,6 +108,53 @@ jobs:
           name: cloud-mail-android-emulator-evidence
           path: mail-kmp/composeApp/build/android-smoke/**
 
+  android-mailbox:
+    needs: android
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-35 build-tools;35.0.0
+          log-accepted-android-sdk-licenses: false
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: true
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: mail-worker/pnpm-lock.yaml
+      - name: Install isolated Worker fixture runtime
+        run: pnpm --dir mail-worker install --frozen-lockfile
+      # This separate APK may reach only loopback HTTP. It is never uploaded.
+      - name: Local-HTTP Debug APK for the synthetic Worker
+        working-directory: mail-kmp
+        run: ./gradlew --no-daemon --dependency-verification=strict -PcloudMailAllowLocalHttp=true -PcloudMailServerUrl= :composeApp:assembleDebug
+      - name: Enable emulator hardware acceleration
+        run: sudo chmod 666 /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          script: python3 mail-kmp/scripts/android-mailbox-regression.py mail-kmp/composeApp/build/outputs/apk/debug/composeApp-debug.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cloud-mail-android-mailbox-metrics
+          path: mail-kmp/composeApp/build/android-mailbox/metrics.json
+
   desktop:
     strategy:
       fail-fast: false
