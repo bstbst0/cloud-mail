@@ -23,6 +23,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     private var refreshJob: Job? = null
     private var refreshRequested = false
     private var cacheJob: Job? = null
+    private var forwardJob: Job? = null
     init {
         val server = platform.secret("server") ?: platform.defaultServerUrl
         val session = platform.secret("session")?.let { runCatching { MailJson.decodeFromString<Session>(it) }.getOrNull() }
@@ -65,9 +66,11 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         val selected = _state.value.selected?.let { store.message(it.id) }
         val accounts = store.accounts()
         val allowed = accounts.map { it.id }.toSet()
+        val address = snapshot.selectedAccountId?.takeIf { it in allowed }
+        val removed = address != snapshot.selectedAccountId
         val messages = cached.values.filter {
             !it.deleted && it.accountId in allowed &&
-                (snapshot.selectedAccountId == null || it.accountId == snapshot.selectedAccountId) && it.inFolder(snapshot.folder)
+                (address == null || it.accountId == address) && it.inFolder(snapshot.folder)
         }.sortedWith(compareByDescending<Message> { it.receivedAt }.thenByDescending { it.id })
         val drafts = store.drafts().filter { it.accountId in allowed }
         currentCoroutineContext().ensureActive()
@@ -75,17 +78,26 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         _state.update { old ->
             if (old.folder != snapshot.folder || old.selectedAccountId != snapshot.selectedAccountId ||
                 old.search != snapshot.search || old.session == null) return@update old
-            val results = old.search?.let { search ->
+            val results = old.search?.takeUnless { removed }?.let { search ->
                 old.messages.mapNotNull { cached[it.id] }.filter { it.accountId in allowed && search.matchesFields(it) }
             }
             val detail = old.selected?.takeIf { it.accountId in allowed && cached[it.id]?.deleted == false }
+            val composer = old.composer?.takeIf { it.accountId in allowed }
             old.copy(
+                // A save or discard publishes a new list while this cache read can still be in flight.
                 drafts = if (old.drafts === snapshot.drafts) drafts else old.drafts.filter { it.accountId in allowed },
-                composer = old.composer?.takeIf { it.accountId in allowed },
+                composer = composer, sending = old.sending && composer != null,
+                preparingAttachments = old.preparingAttachments && composer != null,
+                selectedAccountId = address,
+                query = if (removed) "" else old.query,
+                search = old.search?.takeUnless { removed },
+                searching = old.searching && !removed,
+                searchProblem = old.searchProblem?.takeUnless { removed },
+                nextSearchPage = old.nextSearchPage?.takeUnless { removed },
                 accounts = accounts, messages = results ?: messages,
                 selected = detail?.let { current -> selected?.takeIf { it.id == current.id && !it.deleted } ?: current },
                 theme = settings.theme, textScale = settings.textScale, remoteImages = settings.remoteImages,
-                defaultAccountId = settings.defaultAccountId, gestureRead = settings.gestureRead,
+                defaultAccountId = settings.defaultAccountId?.takeIf { it in allowed }, gestureRead = settings.gestureRead,
                 gestureDelete = settings.gestureDelete, syncMinutes = settings.syncMinutes,
                 dynamicColor = settings.dynamicColor, preferHtml = settings.preferHtml
             )
@@ -195,6 +207,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 val page = repository.searchPage(filters, cursor)
                 currentCoroutineContext().ensureActive()
                 _state.update {
+                    if (it.search != filters) return@update it
                     val existing = if (cursor == null) emptyList() else it.messages
                     it.copy(messages = (existing + page.messages).distinctBy { message -> message.id },
                         nextSearchPage = page.next, offline = false)
@@ -206,7 +219,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                         val accounts = store.accounts().map { it.id }.toSet()
                         store.summaries(filters).filter { it.accountId in accounts }.sortedByDescending { it.id }
                     }
-                    _state.update { it.copy(messages = local, nextSearchPage = null, offline = true) }
+                    _state.update { if (it.search == filters) it.copy(messages = local, nextSearchPage = null, offline = true) else it }
                 } else report(error, preserveBusy = true)
             } finally {
                 if (generation == searchGeneration) _state.update { it.copy(searching = false) }
@@ -243,53 +256,105 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     }
     private fun composeResolved(mode: String, message: Message?) {
         if (_state.value.composer != null || _state.value.sending) return
-        val draft = newDraft(platform.randomId(), _state.value, mode, message) ?: return
+        val draft = newDraft(platform.randomId(), _state.value, mode, message)
+        if (draft == null) {
+            _state.update { it.copy(error = "This message or sender address is no longer available.") }
+            return
+        }
         _state.update { it.copy(composer = draft, sendStatus = null) }
         if (mode != "new") updateDraft(draft)
-        if (mode == "forward" && message != null) sessionScope.launch {
+        if (draft.pendingForwardAttachments.isNotEmpty()) prepareForwardAttachments()
+    }
+
+    fun prepareForwardAttachments() {
+        val state = _state.value
+        val draft = state.composer ?: return
+        val files = draft.pendingForwardAttachments
+        if (state.preparingAttachments || state.sending || draft.operationId != null || files.isEmpty()) return
+        _state.update { it.copy(preparingAttachments = true, error = null) }
+        forwardJob = sessionScope.launch {
             try {
-                require(message.attachments.size <= 10) { "A message can contain at most 10 attachments. Add the files you want to forward manually." }
-                require(message.attachments.sumOf { it.size } <= 20 * 1024 * 1024) { "Combined attachments must be smaller than 20 MB." }
-                val forwarded = mutableListOf<OutgoingAttachment>()
-                for (attachment in message.attachments) {
-                    val file = OutgoingAttachment(attachment.name, attachment.mimeType, encodeAttachment(repository.attachment(attachment.id)))
-                    validateAttachments(forwarded + file)
-                    forwarded += file
+                require(files.size <= 10) { "A message can contain at most 10 attachments." }
+                require(files.sumOf { it.size } <= 20 * 1024 * 1024) { "Combined attachments must be smaller than 20 MB." }
+                val forwarded = withContext(platform.cacheDispatcher) {
+                    val prepared = mutableListOf<OutgoingAttachment>()
+                    for (attachment in files) {
+                        val bytes = repository.attachment(attachment.id)
+                        prepared += OutgoingAttachment(attachment.name, attachment.mimeType, encodeAttachment(bytes))
+                        validateAttachments(prepared)
+                    }
+                    prepared
                 }
                 currentCoroutineContext().ensureActive()
-                _state.value.composer?.takeIf { it.id == draft.id }?.let { updateDraft(it.copy(attachments = it.attachments + forwarded)) }
-            } catch (error: Throwable) { report(error) }
+                val current = _state.value.composer?.takeIf { it.id == draft.id } ?: return@launch
+                val combined = current.attachments + forwarded
+                validateAttachments(combined)
+                persistDraft(current.copy(attachments = combined, pendingForwardAttachments = emptyList()))
+                _state.update { it.copy(offline = false) }
+            } catch (error: Throwable) {
+                if (_state.value.composer?.id == draft.id) report(error, preserveBusy = true)
+            } finally {
+                if (isActive && _state.value.composer?.id == draft.id) {
+                    _state.update { it.copy(preparingAttachments = false) }
+                }
+            }
         }
     }
+
+    fun omitForwardAttachments() {
+        val state = _state.value
+        val draft = state.composer ?: return
+        if (state.sending || draft.operationId != null || draft.pendingForwardAttachments.isEmpty()) return
+        forwardJob?.cancel()
+        _state.update { it.copy(preparingAttachments = false, error = null) }
+        persistDraft(draft.copy(pendingForwardAttachments = emptyList()))
+    }
+
     fun updateDraft(draft: Draft) {
         val current = _state.value
-        if (current.session == null || current.composer?.id != draft.id ||
+        val active = current.composer ?: return
+        if (current.session == null || active.id != draft.id ||
             current.accounts.none { it.id == draft.accountId } || current.sending ||
-            current.composer.operationId != null || draft.operationId != null) return
+            active.operationId != null || draft.operationId != null ||
+            active.replyToId != draft.replyToId || active.forwardOfId != draft.forwardOfId ||
+            active.pendingForwardAttachments != draft.pendingForwardAttachments ||
+            (active.fixedSender && active.accountId != draft.accountId)) return
         try { validateAttachments(draft.attachments) }
         catch (error: IllegalArgumentException) { _state.update { it.copy(error = error.message) }; return }
         persistDraft(draft)
     }
     fun openDraft(draft: Draft) {
         val state = _state.value
-        if (state.sending || state.composer != null) return
-        val saved = state.drafts.find { it.id == draft.id } ?: return
-        if (state.accounts.any { it.id == saved.accountId }) {
-            _state.update { it.copy(composer = saved, sendStatus = saved.sendStatus) }
+        if (state.sending || state.composer != null || state.drafts.none { it.id == draft.id }) return
+        sessionScope.launch {
+            try {
+                val saved = withContext(platform.cacheDispatcher) { store.draft(draft.id) } ?: return@launch
+                currentCoroutineContext().ensureActive()
+                val current = _state.value
+                if (current.sending || current.composer != null || saved !in current.drafts ||
+                    current.accounts.none { it.id == saved.accountId } ||
+                    (current.selectedAccountId != null && current.selectedAccountId != saved.accountId)) return@launch
+                _state.update { it.copy(composer = saved, sendStatus = saved.sendStatus) }
+                if (saved.pendingForwardAttachments.isNotEmpty()) prepareForwardAttachments()
+            } catch (error: Throwable) { report(error, preserveBusy = true) }
         }
     }
     fun closeComposer() {
-        if (!_state.value.sending) _state.update { it.copy(composer = null, sendStatus = null) }
+        if (_state.value.sending) return
+        forwardJob?.cancel()
+        _state.update { it.copy(composer = null, sendStatus = null, preparingAttachments = false) }
     }
     fun discardDraft() {
         val draft = _state.value.composer ?: return
         if (_state.value.sending || draft.operationId != null) return
+        forwardJob?.cancel()
         store.deleteDraft(draft.id)
-        _state.update { state -> state.copy(composer = null, sendStatus = null, drafts = state.drafts.filterNot { it.id == draft.id }) }
+        _state.update { state -> state.copy(composer = null, sendStatus = null, preparingAttachments = false,
+            drafts = state.drafts.filterNot { it.id == draft.id }) }
     }
     fun send() {
         val original = _state.value.composer ?: return
-        if (_state.value.sending) return
+        if (_state.value.sending || _state.value.preparingAttachments || original.pendingForwardAttachments.isNotEmpty()) return
         if (original.operationId != null) { checkSendStatus(); return }
         if (original.to.isBlank()) { _state.update { it.copy(error = "Add at least one recipient.") }; return }
         try { validateAttachments(original.attachments) } catch (error: IllegalArgumentException) { _state.update { it.copy(error = error.message) }; return }
@@ -302,7 +367,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 if (error is CancellationException) throw error
                 val definitive = error is MailException && error.code in listOf(400, 403, 404, 413, 422)
                 val saved = if (definitive) draft.copy(operationId = null, sendStatus = "failed") else draft.copy(sendStatus = "uncertain")
-                persistDraft(saved)
+                if (_state.value.composer?.id == draft.id) persistDraft(saved)
                 report(error)
             }
         }
@@ -321,6 +386,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }
     }
     private fun handleSendResult(draft: Draft, result: SendResult) {
+        if (_state.value.composer?.id != draft.id) return
         if (result.status == "sent") {
             store.deleteDraft(draft.id)
             _state.update { state -> state.copy(composer = null, sending = false, sendStatus = "sent",

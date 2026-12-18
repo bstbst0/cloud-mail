@@ -269,6 +269,12 @@ describe('Durable send operations with an isolated Resend test double', () => {
   expect((await env.db.prepare('SELECT send_count FROM user WHERE user_id=1').first()).send_count).toBe(1);
   expect((await env.db.prepare("SELECT COUNT(*) n FROM email WHERE type=1 AND user_id=1").first()).n).toBe(1);
  });
+ it('binds native replies to the address of the original even with two owned addresses', async () => {
+  await env.db.prepare("INSERT INTO account(account_id,email,name,user_id) VALUES (3,'second@example.com','Second',1)").run();
+  const payload = {...send('fixture-mismatched-reply'),accountId:3,replyToId:11,to:['user2@example.com'],cc:[],bcc:[]};
+  expect((await request('/app/v1/send',tokens[1],'POST',payload)).code).toBe(400);
+  expect((await request('/app/v1/send/fixture-mismatched-reply',tokens[1])).code).toBe(404);
+ });
  it('claims concurrent requests once and preserves reply threading headers',async () => {
   let wireMessageId;
   fetchMock.get('https://api.resend.com').intercept({path:'/emails',method:'POST',body:body=>{const p=JSON.parse(body);wireMessageId=p.headers['Message-ID'];return /^<[^<>\s]+@example\.com>$/.test(wireMessageId)&&p.headers['in-reply-to']==='<fixture@invalid>'&&p.headers.references==='<fixture@invalid>'&&p.cc[0]==='cc@outside.invalid'&&p.bcc[0]==='bcc@outside.invalid';}}).reply(200,JSON.stringify({id:'fixture-concurrent-send'}));

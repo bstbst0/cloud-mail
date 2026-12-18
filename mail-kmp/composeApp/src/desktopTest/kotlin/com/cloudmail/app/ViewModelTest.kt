@@ -76,6 +76,133 @@ class ViewModelTest {
         assertEquals("other@example.com", followUp.to)
         assertEquals("Author@example.com", followUp.cc)
         assertNull(newDraft("draft", state, "reply", message.copy(accountId = 9)))
+        val sentToSelf = sent.copy(to = listOf("ME@example.com", "other@example.com"), subject = "回覆：Notes")
+        val replyToSent = assertNotNull(newDraft("draft", state, "reply", sentToSelf))
+        assertEquals("other@example.com", replyToSent.to)
+        assertEquals(sentToSelf.subject, replyToSent.subject)
+        val forwarded = assertNotNull(newDraft("draft", state, "forward", sent.copy(subject = "Fwd: Notes")))
+        assertEquals("Fwd: Notes", forwarded.subject)
+        assertTrue(forwarded.text.contains("Forwarded message"))
+        assertFalse(forwarded.text.contains("On ,"))
+        assertTrue(forwarded.bcc.isBlank())
+    }
+
+    @Test fun revokingTheSelectedAddressClearsItsStateAndKeepsNewComposeUsable() = runTest {
+        var accounts = listOf(Account(1, "home@example.com"), Account(2, "work@example.com"))
+        val client = HttpClient(testEngine { request ->
+            val data = when {
+                request.url.encodedPath.endsWith("login") -> MailJson.encodeToString(Session("synthetic", 1, accounts.first().email, 4_000_000_000))
+                request.url.encodedPath.endsWith("sync") -> MailJson.encodeToString(SyncPage(listOf(Message(11, 1)), accounts, "cursor", false))
+                else -> "null"
+            }
+            respond("{\"code\":200,\"data\":$data}", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        })
+        val vm = newViewModel(TestPlatform(client))
+        vm.login("https://cloud.test", accounts.first().email, "fixture")
+        vm.setAccount(2)
+        vm.setDefaultAccount(2)
+        vm.compose()
+        vm.updateDraft(assertNotNull(vm.state.value.composer).copy(text = "work"))
+        accounts = accounts.take(1)
+        vm.refresh()
+        runCurrent()
+        val state = vm.state.value
+        assertNull(state.selectedAccountId)
+        assertNull(state.defaultAccountId)
+        assertNull(state.composer)
+        assertTrue(state.drafts.isEmpty())
+        assertEquals(listOf(11L), state.messages.map { it.id })
+        vm.compose("reply", Message(22, 2))
+        assertNull(vm.state.value.composer)
+        assertNotNull(vm.state.value.error)
+        vm.compose()
+        assertEquals(1L, assertNotNull(vm.state.value.composer).accountId)
+        vm.logout()
+    }
+
+    @Test fun discardingWhileReadingTheOldDraftSnapshotCannotRestoreIt() = runTest {
+        val client = HttpClient(testEngine { request ->
+            val data = when {
+                request.url.encodedPath.endsWith("login") -> MailJson.encodeToString(Session("synthetic", 1, "me@example.com", 4_000_000_000))
+                request.url.encodedPath.endsWith("sync") -> MailJson.encodeToString(SyncPage(emptyList(), listOf(Account(1, "me@example.com")), "cursor", false))
+                else -> "null"
+            }
+            respond("{\"code\":200,\"data\":$data}", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        })
+        val base = TestPlatform(client)
+        var duringRead: (() -> Unit)? = null
+        val vm = newViewModel(object : PlatformServices by base {
+            override fun decrypt(bytes: ByteArray): ByteArray {
+                val plain = base.decrypt(bytes)
+                if ("discard-me" in plain.decodeToString()) duringRead?.invoke()
+                return plain
+            }
+        })
+        vm.login("https://cloud.test", "me@example.com", "fixture")
+        vm.compose()
+        val old = assertNotNull(vm.state.value.composer).copy(text = "discard-me")
+        vm.updateDraft(old)
+        duringRead = {
+            duringRead = null
+            vm.discardDraft()
+        }
+        vm.setFolder("inbox")
+        runCurrent()
+        assertNull(duringRead)
+        assertTrue(vm.state.value.drafts.isEmpty())
+        vm.openDraft(old)
+        assertNull(vm.state.value.composer)
+        vm.logout()
+    }
+
+    @Test fun forwardWaitsForOriginalFilesAndResumesAfterCloseWithoutChangingSender() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val accounts = listOf(Account(1, "me@example.com"), Account(2, "work@example.com"))
+        val sends = mutableListOf<SendRequest>()
+        val client = HttpClient(testEngine { request ->
+            val path = request.url.encodedPath
+            if (path.endsWith("attachments/70")) {
+                gate.await()
+                return@testEngine respond(byteArrayOf(1, 2, 3), HttpStatusCode.OK)
+            }
+            val data = when {
+                path.endsWith("login") -> MailJson.encodeToString(Session("synthetic", 1, accounts.first().email, 4_000_000_000))
+                path.endsWith("sync") -> MailJson.encodeToString(SyncPage(emptyList(), accounts, "cursor", false))
+                path.endsWith("send") -> {
+                    val body = (request.body as io.ktor.http.content.TextContent).text
+                    sends += MailJson.decodeFromString<SendRequest>(body)
+                    MailJson.encodeToString(SendResult(sends.last().operationId, "sent"))
+                }
+                else -> "null"
+            }
+            respond("{\"code\":200,\"data\":$data}", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        })
+        val vm = newViewModel(TestPlatform(client))
+        vm.login("https://cloud.test", accounts.first().email, "fixture")
+        val original = Message(7, 1, subject = "Report", attachments = listOf(Attachment(70, "report.pdf", "application/pdf", 3)))
+        vm.compose("forward", original)
+        val draft = assertNotNull(vm.state.value.composer).copy(to = "recipient@example.com")
+        vm.updateDraft(draft)
+        vm.updateDraft(draft.copy(accountId = 2))
+        assertEquals(1L, vm.state.value.composer?.accountId)
+        assertTrue(vm.state.value.preparingAttachments)
+        vm.send()
+        assertTrue(sends.isEmpty())
+        vm.closeComposer()
+        assertFalse(vm.state.value.preparingAttachments)
+        vm.openDraft(draft)
+        vm.send()
+        assertTrue(sends.isEmpty())
+        gate.complete(Unit)
+        runCurrent()
+        assertFalse(vm.state.value.preparingAttachments)
+        vm.send()
+        runCurrent()
+        val sent = sends.single()
+        assertEquals(listOf("recipient@example.com"), sent.to)
+        assertEquals("AQID", sent.attachments.single().contentBase64)
+        assertNull(sent.replyToId)
+        vm.logout()
     }
 
     @Test fun repeatedRefreshesCoalesceInsteadOfQueuingMailboxDownloads() = runTest {

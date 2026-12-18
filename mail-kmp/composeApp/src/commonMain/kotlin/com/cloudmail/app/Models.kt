@@ -22,7 +22,14 @@ import kotlinx.serialization.Serializable
 }
 @Serializable data class SendRequest(val operationId: String, val accountId: Long, val to: List<String>, val cc: List<String>, val bcc: List<String>, val subject: String, val text: String, val html: String, val replyToId: Long?, val attachments: List<OutgoingAttachment>)
 @Serializable data class SendResult(val operationId: String, val status: String, val messageId: Long? = null)
-@Serializable data class Draft(val id: String, val accountId: Long, val to: String = "", val cc: String = "", val bcc: String = "", val subject: String = "", val text: String = "", val html: String = "", val replyToId: Long? = null, val attachments: List<OutgoingAttachment> = emptyList(), val operationId: String? = null, val sendStatus: String? = null)
+@Serializable data class Draft(
+    val id: String, val accountId: Long, val to: String = "", val cc: String = "", val bcc: String = "",
+    val subject: String = "", val text: String = "", val html: String = "", val replyToId: Long? = null,
+    val attachments: List<OutgoingAttachment> = emptyList(), val operationId: String? = null, val sendStatus: String? = null,
+    val forwardOfId: Long? = null, val pendingForwardAttachments: List<Attachment> = emptyList()
+) {
+    val fixedSender get() = replyToId != null || forwardOfId != null
+}
 @Serializable data class Settings(val preferHtml: Boolean = true, val dynamicColor: Boolean = true, val theme: String = "system", val textScale: Float = 1f, val remoteImages: Boolean = false, val defaultAccountId: Long? = null, val gestureRead: String = "read", val gestureDelete: String = "delete", val syncMinutes: Int = 15)
 data class AppState(
     val serverUrl: String = "", val session: Session? = null, val accounts: List<Account> = emptyList(),
@@ -30,6 +37,7 @@ data class AppState(
     val syncProcessed: Int = 0, val query: String = "", val loading: Boolean = false, val searching: Boolean = false, val error: String? = null, val offline: Boolean = false,
     val search: MailSearch? = null, val nextSearchPage: String? = null, val searchProblem: String? = null,
     val drafts: List<Draft> = emptyList(), val composer: Draft? = null, val sending: Boolean = false, val sendStatus: String? = null,
+    val preparingAttachments: Boolean = false,
     val theme: String = "system", val textScale: Float = 1f, val remoteImages: Boolean = false,
     val selectedAccountId: Long? = null, val defaultAccountId: Long? = null,
     val gestureRead: String = "read", val gestureDelete: String = "delete", val syncMinutes: Int = 15,

@@ -200,7 +200,10 @@ const appService = {
   const recipients=[p.to,p.cc||[],p.bcc||[]];
   if(!Array.isArray(p.to)||!p.to.length||recipients.some(list=>!Array.isArray(list))||recipients.flat().length>50||recipients.flat().some(a=>typeof a!=='string'||a.length>320||!/^([^\s<>@]+)@([^\s<>@]+\.[^\s<>@]+)$/.test(a))) throw new BizError('Invalid recipients',400);
   if(typeof p.subject!=='string'||p.subject.length>998||/[\r\n]/.test(p.subject)||typeof p.text!=='string'||typeof p.html!=='string'||p.text.length+p.html.length>1024*1024) throw new BizError('Invalid message body',400);
-  if(p.replyToId) await this.message(c,userId,p.replyToId);
+  if (p.replyToId != null) {
+   const original = await this.message(c,userId,p.replyToId);
+   if (original.accountId !== accountId) throw new BizError('Reply must use the original address',400);
+  }
   const attachments=p.attachments||[];
   if(!Array.isArray(attachments)||attachments.length>10)throw new BizError('Too many attachments',413);
   let size=0;

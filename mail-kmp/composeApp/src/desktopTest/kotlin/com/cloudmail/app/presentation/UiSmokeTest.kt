@@ -44,6 +44,7 @@ class UiSmokeTest {
         onNodeWithText("A safe fixture message for local UI testing.").assertIsDisplayed()
         screenshot("message-detail-compact")
         onNodeWithText("Reply").performClick()
+        onNodeWithText("From: reader@example.com").assertIsNotEnabled()
         onNodeWithText("Subject").assertIsDisplayed()
         screenshot("composer-compact")
         onNodeWithText("Save & close").performClick()
@@ -53,6 +54,26 @@ class UiSmokeTest {
         onNodeWithText("Dark").performClick()
         screenshot("settings-compact-dark")
         onNodeWithText("Prefer HTML mail").assertIsDisplayed()
+    }
+
+    @Test fun failedForwardKeepsSendLockedUntilFilesAreExplicitlyOmitted() = runDesktopComposeUiTest(width = 420, height = 780) {
+        val vm = MailViewModel(UiPlatform())
+        setContent { Box(Modifier.requiredSize(420.dp, 780.dp)) { TestApp(vm) } }
+        vm.login("https://fixture.example", "reader@example.com", "test-only-password")
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
+        vm.compose("forward", Message(6, 1, "sender@example.com", subject = "Report",
+            attachments = listOf(Attachment(78, "report.pdf", "application/pdf", 20))))
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.error != null && !vm.state.value.preparingAttachments }
+        onNodeWithText("From: reader@example.com").assertIsNotEnabled()
+        onNodeWithText("To").performTextInput("other@example.com")
+        onNodeWithText("Send").assertIsNotEnabled()
+        onNodeWithText("Retry downloads").performClick()
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.error != null && !vm.state.value.preparingAttachments }
+        onNodeWithText("Send").assertIsNotEnabled()
+        screenshot("forward-compact-retry")
+        onNodeWithText("Forward without original files").performClick()
+        onNodeWithText("Send").assertIsEnabled()
+        onNodeWithText("Retry downloads").assertDoesNotExist()
     }
 
     @Test fun searchSuggestionsAndFiltersAreKeyboardAndPointerAccessible() = runDesktopComposeUiTest(width = 960, height = 720) {
@@ -185,6 +206,7 @@ private class UiPlatform(private val loginFailure: Boolean = false) : PlatformSe
     override val persistentSecureStorage = false
     override fun httpClient() = HttpClient(MockEngine { request ->
         if (failNetwork) throw java.io.IOException("Test-only network failure")
+        if (request.url.encodedPath.endsWith("/attachments/78")) return@MockEngine respond("", HttpStatusCode.NotFound)
         if (loginFailure && request.url.encodedPath.endsWith("/login")) return@MockEngine respond("{\"code\":401,\"message\":\"Invalid credentials\",\"data\":null}", HttpStatusCode.Unauthorized, headersOf(HttpHeaders.ContentType, "application/json"))
         val data = when {
             request.url.encodedPath.endsWith("/login") -> MailJson.encodeToString(Session("fixture-session", 1, account.email, 4_000_000_000))

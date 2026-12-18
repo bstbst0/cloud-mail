@@ -30,6 +30,9 @@ class MailStore(private val platform: PlatformServices) {
     fun accounts() = all<Account>("account")
     fun pending() = all<PendingAction>("action").sortedBy { it.sequence }
     fun drafts() = all<Draft>("draft")
+    fun draft(id: String): Draft? = db.cacheQueries.entry(owner, "draft", id).executeAsOneOrNull()?.let {
+        MailJson.decodeFromString<Draft>(platform.decrypt(it).decodeToString())
+    }
     fun settings() = all<Settings>("settings").firstOrNull() ?: Settings()
     fun cursor() = all<String>("cursor").firstOrNull()
     fun saveSettings(settings: Settings) = put("settings", "settings", settings)

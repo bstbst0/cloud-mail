@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -28,14 +29,16 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
     var discard by remember { mutableStateOf(false) }
     val editable = !state.sending && draft.operationId == null
     val contacts = if (editable && !fromMenu && !discard) rememberRecipientContacts(state, draft.accountId) else emptyList()
-    val canSend = !state.sending && !state.offline && (draft.operationId != null || (draft.to.isNotBlank() && draft.accountId > 0))
+    val pendingFiles = draft.pendingForwardAttachments.isNotEmpty()
+    val canSend = !state.sending && !state.offline && !pendingFiles && !state.preparingAttachments &&
+        (draft.operationId != null || (draft.to.isNotBlank() && draft.accountId > 0))
     DisposableEffect(Unit) { onDispose { onEditing(false) } }
     fun saveRich(next: RichText) { rich = next; vm.updateDraft(draft.copy(text = next.text, html = next.html())) }
     Dialog(onDismissRequest = { if (!state.sending) vm.closeComposer() }, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = !state.sending, dismissOnClickOutside = !state.sending)) {
         Surface(Modifier.widthIn(max = 840.dp).fillMaxWidth().fillMaxHeight(.94f).padding(12.dp), shape = MaterialTheme.shapes.large, tonalElevation = 4.dp) {
             Column(Modifier.imePadding()) {
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
-                    val compact = maxWidth < 480.dp
+                    val compact = maxWidth < 360.dp * LocalDensity.current.fontScale || (draft.operationId != null && maxWidth < 480.dp)
                     val sendAction: @Composable () -> Unit = {
                         FilledTonalButton(onClick = { if (draft.operationId != null) vm.checkSendStatus() else vm.send() }, enabled = canSend) {
                             if (state.sending) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -48,23 +51,53 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             IconButton(onClick = { vm.closeComposer() }, enabled = !state.sending) { Icon(Icons.Default.Close, "Close and save draft") }
                             Column(Modifier.weight(1f)) {
-                                Text(if (draft.replyToId != null) "Reply" else "New message", style = MaterialTheme.typography.titleLarge)
-                                Text("Draft saved automatically", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                val title = when {
+                                    draft.replyToId != null -> "Reply"
+                                    draft.forwardOfId != null -> "Forward"
+                                    else -> "New message"
+                                }
+                                Text(title, style = MaterialTheme.typography.titleLarge)
+                                Text(if (state.preparingAttachments) "Preparing attachments…" else "Draft saved automatically",
+                                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             if (!compact) sendAction()
                         }
                         if (compact) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { sendAction() }
                     }
                 }
-                if (state.sending) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (state.sending || state.preparingAttachments) LinearProgressIndicator(Modifier.fillMaxWidth())
                 HorizontalDivider()
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Box {
-                        OutlinedButton(onClick = { fromMenu = true }, enabled = editable, modifier = Modifier.fillMaxWidth()) {
-                            Text("From: ${state.accounts.firstOrNull { it.id == draft.accountId }?.email ?: "Choose an address"}", Modifier.weight(1f)); Icon(Icons.Default.ExpandMore, null)
+                        OutlinedButton(
+                            onClick = { fromMenu = true },
+                            enabled = editable && !draft.fixedSender,
+                            colors = ButtonDefaults.outlinedButtonColors(disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (draft.fixedSender) {
+                                Icon(Icons.Default.Lock, "Original sender address", Modifier.size(16.dp))
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text("From: ${state.accounts.firstOrNull { it.id == draft.accountId }?.email ?: "Choose an address"}", Modifier.weight(1f))
+                            if (!draft.fixedSender) Icon(Icons.Default.ExpandMore, null)
                         }
                         DropdownMenu(expanded = fromMenu, onDismissRequest = { fromMenu = false }) {
                             state.accounts.forEach { account -> DropdownMenuItem(text = { Text(account.email) }, onClick = { vm.updateDraft(draft.copy(accountId = account.id)); fromMenu = false }) }
+                        }
+                    }
+                    if (pendingFiles) {
+                        val count = draft.pendingForwardAttachments.size
+                        Text(
+                            if (state.preparingAttachments) "Downloading original attachments ($count)"
+                            else if (count == 1) "Couldn’t download the original attachment"
+                            else "Couldn’t download all $count attachments",
+                            color = if (state.preparingAttachments) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        FlowRow {
+                            if (!state.preparingAttachments) TextButton(onClick = vm::prepareForwardAttachments) { Text("Retry downloads") }
+                            TextButton(onClick = vm::omitForwardAttachments) { Text("Forward without original files") }
                         }
                     }
                     RecipientField(
@@ -88,7 +121,7 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                                 IconButton(onClick = { saveRich(rich.toggle(editor.selection.min, editor.selection.max, tag)) }, enabled = editable && !editor.selection.collapsed) { Icon(icon, label) }
                             }
                             Spacer(Modifier.weight(1f))
-                            IconButton(onClick = vm::addAttachment, enabled = editable) { Icon(Icons.Default.AttachFile, "Add attachments") }
+                            IconButton(onClick = vm::addAttachment, enabled = editable && !pendingFiles) { Icon(Icons.Default.AttachFile, "Add attachments") }
                         }
                     }
                     OutlinedTextField(editor.copy(annotatedString = rich.annotated()), { next -> editor = next; if (next.text != rich.text) saveRich(rich.edit(next.text)) }, Modifier.fillMaxWidth().heightIn(min = 220.dp).onFocusChanged { onEditing(it.isFocused) }, label = { Text("Message") }, enabled = editable, supportingText = { Text("Select text to apply bold, italic or underline.") })
@@ -98,7 +131,7 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                         } }
                     }
                     state.sendStatus?.let { Text(it, color = if (it.contains("success", ignoreCase = true)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error) }
-                    state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    state.error?.takeUnless { pendingFiles }?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (state.offline) Text("You're offline. This draft is saved; send it when your connection returns.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     if (draft.sendStatus == "uncertain") Text("Delivery is being checked. Sending is disabled to avoid duplicate mail.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                 }
