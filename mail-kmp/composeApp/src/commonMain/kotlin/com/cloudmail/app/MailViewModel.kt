@@ -272,25 +272,44 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     }
 
     private fun changeMailbox(folder: String, accountId: Long?) {
-        notificationJob?.cancel()
+        dismissNotification()
         resetMailbox(folder, accountId)
         publishCache()
     }
 
+    internal fun dismissNotification() {
+        notificationJob?.cancel()
+        notificationJob = null
+        if (state.value.notificationWaiting) _state.update { it.copy(notificationWaiting = false) }
+    }
+
     internal fun openNotification(target: NotificationTarget) {
         if (!target.matches(state.value)) return
-        notificationJob?.cancel()
+        dismissNotification()
         notificationJob = sessionScope.launch {
             try {
                 // Notification delivery follows a committed sync. Read that mailbox even if
                 // the last foreground view was Sent, a search, or a different address.
-                val current = state.first { it.composer == null }
-                if (!target.matches(current)) return@launch
-                val address = current.selectedAccountId?.let {
-                    withContext(store.dispatcher) { store.message(target.id)?.accountId }
+                if (state.value.composer != null) {
+                    _state.update { it.copy(notificationWaiting = true) }
+                    state.first { it.composer == null }
+                    _state.update { it.copy(notificationWaiting = false) }
                 }
                 if (!target.matches(state.value)) return@launch
-                resetMailbox("inbox", address)
+                val address = publicationLock.withLock {
+                    withContext(store.dispatcher) {
+                        store.mailbox()[target.id]?.takeIf { row ->
+                            !row.deleted && row.inFolder("inbox") && store.accounts().any { it.id == row.accountId }
+                        }?.accountId
+                    }
+                }
+                val current = state.value
+                if (!target.matches(current) || current.composer != null) return@launch
+                if (address == null) {
+                    _state.update { it.copy(error = "This message is no longer in your inbox.") }
+                    return@launch
+                }
+                resetMailbox("inbox", address.takeIf { current.selectedAccountId != null })
                 publishCacheNow()
                 val inbox = state.value
                 if (!target.matches(inbox) || inbox.composer != null) return@launch
@@ -312,7 +331,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
 
     fun search(query: String, read: Boolean? = null, hasAttachment: Boolean? = null,
                after: String? = null, before: String? = null) {
-        notificationJob?.cancel()
+        dismissNotification()
         val filters = parseMailSearch(query, _state.value.selectedAccountId, read, hasAttachment, after, before)
         val active = query.isNotBlank() || read != null || hasAttachment != null || after != null || before != null
         searchJob?.cancel()
@@ -377,7 +396,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }
     }
     fun select(message: Message?) {
-        notificationJob?.cancel()
+        dismissNotification()
         showMessage(message)
     }
     private fun showMessage(message: Message?) {

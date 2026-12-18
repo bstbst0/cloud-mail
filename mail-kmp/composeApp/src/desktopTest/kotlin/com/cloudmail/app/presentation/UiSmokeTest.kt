@@ -29,6 +29,25 @@ import kotlin.test.assertTrue
 import org.jetbrains.skia.Image
 
 class UiSmokeTest {
+    @Test fun notificationWhileComposingCanBeDismissedWithoutLosingTheDraft() =
+        runDesktopComposeUiTest(width = 420, height = 780) {
+            val vm = MailViewModel(UiPlatform())
+            setContent { TestApp(vm) }
+            vm.login("https://fixture.example", "reader@example.com", "test-only-password")
+            waitUntil(timeoutMillis = 10_000) { vm.state.value.messages.isNotEmpty() && !vm.state.value.loading }
+            runOnIdle { vm.compose() }
+            onNodeWithText("Subject").performTextInput("Plan for next week")
+            runOnIdle { vm.openNotification(NotificationTarget(1, "https://fixture.example#1")) }
+            onNodeWithText("New mail will open when you close this draft.").assertIsDisplayed()
+            screenshot("notification-waiting-compact")
+            onNodeWithContentDescription("Cancel opening new mail").performClick()
+            onNodeWithText("Plan for next week").assertIsDisplayed()
+            onNodeWithText("Save & close").performClick()
+            waitForIdle()
+            assertEquals(null, vm.state.value.selected)
+            assertEquals("Plan for next week", vm.state.value.drafts.single().subject)
+        }
+
     @Test fun notificationLeavesSettingsAndDraftsToShowTheMessage() =
         runDesktopComposeUiTest(width = 1280, height = 900) {
             val vm = MailViewModel(UiPlatform())
