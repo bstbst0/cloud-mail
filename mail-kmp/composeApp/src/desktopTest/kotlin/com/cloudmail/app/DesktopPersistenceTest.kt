@@ -4,8 +4,10 @@ import app.cash.sqldelight.db.SqlDriver
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import com.cloudmail.db.MailDatabase
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import kotlin.test.*
 
@@ -118,6 +120,39 @@ class DesktopPersistenceTest {
             drivers.forEach { it.close() }
             platform.httpClient().close()
             directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun memoryOnlyTransactionsAreIsolatedAcrossThreadsAndReleaseAfterRollback() {
+        val base = TestPlatform(io.ktor.client.HttpClient(testEngine { error("Network unused") }))
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            base.databaseDriver().use { driver ->
+                val store = MailStore(object : PlatformServices by base {
+                    override fun databaseDriver() = driver
+                }).apply { owner = "synthetic" }
+                val db = MailDatabase(driver)
+                val started = CountDownLatch(1)
+                val writer = db.transactionWithResult<Future<Boolean>> {
+                    store.saveSettings(Settings(theme = "dark"))
+                    val update = executor.submit<Boolean> {
+                        val outer = driver.currentTransaction()
+                        started.countDown()
+                        store.saveDraft(Draft("independent", 1, subject = "Kept"))
+                        outer == null
+                    }
+                    assertTrue(started.await(5, TimeUnit.SECONDS))
+                    rollback(update)
+                }
+                assertTrue(writer.get(5, TimeUnit.SECONDS), "A different thread joined the rolled-back transaction")
+                assertEquals(Settings(), store.settings())
+                assertEquals("Kept", store.draft("independent")?.subject)
+                store.saveSettings(Settings(theme = "light"))
+                assertEquals("light", store.settings().theme)
+            }
+        } finally {
+            executor.shutdownNow()
+            base.httpClient().close()
         }
     }
 

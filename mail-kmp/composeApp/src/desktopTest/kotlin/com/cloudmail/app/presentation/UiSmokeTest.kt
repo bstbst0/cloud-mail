@@ -15,9 +15,7 @@ import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
-import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import com.cloudmail.app.*
-import com.cloudmail.db.MailDatabase
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -158,7 +156,13 @@ class UiSmokeTest {
             onNodeWithContentDescription("Jump to newest message").assertIsDisplayed().performClick()
             onNodeWithText("Letter 100").assertIsDisplayed()
             onNodeWithContentDescription("Jump to newest message").assertDoesNotExist()
-            onNode(hasScrollToIndexAction()).performScrollToIndex(38)
+            val afterJump = rowTop("Letter 100")
+            runOnIdle { state.value = mailbox(150) }
+            waitForIdle()
+            assertEquals(afterJump, rowTop("Letter 100"))
+            onNodeWithContentDescription("Jump to newest message").assertIsDisplayed().performClick()
+            onNodeWithText("Letter 150").assertIsDisplayed()
+            onNode(hasScrollToIndexAction()).performScrollToIndex(88)
             val top = rowTop("Letter 61")
             runOnIdle { state.value = mailbox(640) }
             waitForIdle()
@@ -184,6 +188,33 @@ class UiSmokeTest {
         onNodeWithText("Keep editing").performClick()
         onNodeWithText(draft.subject).assertIsDisplayed()
     }
+
+    @Test fun shrinkingAndReorderingTheMailboxKeepASurvivingVisibleMessageInPlace() =
+        runDesktopComposeUiTest(width = 420, height = 780) {
+            val vm = MailViewModel(UiPlatform())
+            val mail = (640L downTo 1L).map { Message(it, 1, subject = "Letter $it", text = "Message preview") }
+            val state = mutableStateOf(AppState(accounts = listOf(Account(1, "reader@example.com")), messages = mail))
+            setContent {
+                DisposableEffect(vm) { onDispose { vm.dispose() } }
+                MailWorkspace(state.value, vm)
+            }
+            fun rowTop() = onNodeWithText("Letter 102").assertIsDisplayed().fetchSemanticsNode().positionInRoot.y
+            fun publish(messages: List<Message>) {
+                runOnIdle { state.value = state.value.copy(messages = messages) }
+                waitForIdle()
+            }
+            onNode(hasScrollToIndexAction()).performScrollToIndex(537)
+            val top = rowTop()
+            val remaining = mail.filterNot { it.id in 151L..600L }
+            publish(remaining)
+            assertEquals(top, rowTop())
+            val reordered = remaining.drop(80) + remaining.take(80)
+            publish(reordered)
+            assertEquals(top, rowTop())
+            // The first row disappears as a large range moves above the next surviving row.
+            publish(mail.filterNot { it.id == 103L })
+            assertEquals(top, rowTop())
+        }
 
     @Test fun compactLoginReadComposeAndSettings() = runDesktopComposeUiTest(width = 420, height = 780) {
         val platform = UiPlatform()
@@ -242,12 +273,22 @@ class UiSmokeTest {
         onNodeWithText("Confirmed that your earlier message was sent").assertDoesNotExist()
     }
 
+    private fun ComposeUiTest.openCompactComposer() {
+        // The closed drawer also has a Compose label. Tap the floating button in the mailbox.
+        val label = hasText("Compose") and !hasAnyAncestor(hasScrollAction())
+        waitUntil(timeoutMillis = 10_000) {
+            onAllNodes(label, useUnmergedTree = true).fetchSemanticsNodes().size == 1
+        }
+        onNode(label, useUnmergedTree = true).assertIsDisplayed().performTouchInput { click() }
+        waitUntilExactlyOneExists(hasText("To") and hasSetTextAction(), timeoutMillis = 10_000)
+    }
+
     @Test fun checkDeliveryCanSafelyReturnAnUnrecordedSendToEditing() = runDesktopComposeUiTest(width = 420, height = 780) {
         val vm = MailViewModel(UiPlatform())
         setContent { Box(Modifier.requiredSize(420.dp, 780.dp)) { TestApp(vm) } }
         vm.login("https://fixture.example", "reader@example.com", "test-only-password")
         waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
-        vm.compose()
+        openCompactComposer()
         onNodeWithText("To").performTextInput("recipient@example.invalid")
         onNodeWithText("Subject").performTextInput("Saved text")
         onNodeWithText("Send").performClick()
@@ -273,7 +314,7 @@ class UiSmokeTest {
         setContent { Box(Modifier.requiredSize(420.dp, 780.dp)) { TestApp(vm) } }
         vm.login("https://fixture.example", "reader@example.com", "test-only-password")
         waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
-        vm.compose()
+        openCompactComposer()
         onNodeWithText("To").performTextInput("recipient@example.invalid")
         onNodeWithText("Subject").performTextInput("Original")
         onNodeWithText("Send").performClick()
@@ -456,6 +497,7 @@ class UiSmokeTest {
         onRoot().performKeyInput { pressKey(Key.Escape) }
         onNodeWithText("Search subject, people and message content").assertDoesNotExist()
         onRoot().performKeyInput { keyDown(Key.CtrlLeft); pressKey(Key.N); keyUp(Key.CtrlLeft) }
+        waitUntilExactlyOneExists(hasText("New message"), timeoutMillis = 10_000)
         onNodeWithText("New message").assertIsDisplayed()
         onNodeWithText("Save & close").performClick()
         waitUntil(timeoutMillis = 10_000) { vm.state.value.composer == null }
@@ -511,7 +553,7 @@ private class UiPlatform(private val loginFailure: Boolean = false) : PlatformSe
         }
         respond("{\"code\":200,\"message\":\"success\",\"data\":$data}", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
     })
-    override fun databaseDriver() = JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).also { MailDatabase.Schema.create(it) }
+    override fun databaseDriver() = memoryMailDriver()
     override fun secret(key: String) = values[key]
     override fun putSecret(key: String, value: String?) { if (value == null) values.remove(key) else values[key] = value }
     override fun encrypt(bytes: ByteArray) = bytes
