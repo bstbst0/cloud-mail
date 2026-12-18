@@ -3,7 +3,14 @@ package com.cloudmail.app
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+internal data class NotificationTarget(val id: Long, val owner: String) {
+    fun matches(state: AppState, nowSeconds: Long = System.currentTimeMillis() / 1000): Boolean {
+        val session = state.session ?: return false
+        return session.expiresAt > nowSeconds && owner == "${state.serverUrl}#${session.userId}"
+    }
+}
 
 /**
  * Notification taps are routed through the non-exported [NotificationRouteActivity]
@@ -12,9 +19,9 @@ import java.util.concurrent.atomic.AtomicLong
  * external callers cannot forge a message selection.
  */
 internal object NotificationOpenInbox {
-    private val pending = AtomicLong(-1)
-    fun offer(id: Long) { pending.set(id) }
-    fun take(): Long? = pending.getAndSet(-1).takeIf { it > 0 }
+    private val pending = AtomicReference<NotificationTarget?>()
+    fun offer(target: NotificationTarget?) { pending.set(target) }
+    fun take(): NotificationTarget? = pending.getAndSet(null)
 }
 
 internal object NotificationRouting {
@@ -31,8 +38,10 @@ internal object NotificationRouting {
     }
 
     /** A tap only opens the message when it was raised for the still signed-in owner. */
-    fun resolve(messageId: Long, notifiedOwner: String?, currentOwner: String?): Long? =
-        if (messageId > 0 && notifiedOwner != null && notifiedOwner == currentOwner) messageId else null
+    fun resolve(messageId: Long, notifiedOwner: String?, currentOwner: String?): NotificationTarget? =
+        if (messageId > 0 && notifiedOwner != null && notifiedOwner == currentOwner) {
+            NotificationTarget(messageId, notifiedOwner)
+        } else null
 }
 
 /**
@@ -46,8 +55,8 @@ class NotificationRouteActivity : Activity() {
         val platform = AndroidPlatform(applicationContext)
         val messageId = intent.getLongExtra(NotificationRouting.EXTRA_MESSAGE_ID, -1)
         val notifiedOwner = intent.getStringExtra(NotificationRouting.EXTRA_OWNER)
-        NotificationRouting.resolve(messageId, notifiedOwner, NotificationRouting.currentOwner(platform::secret))
-            ?.let { NotificationOpenInbox.offer(it) }
+        val current = runCatching { NotificationRouting.currentOwner(platform::secret) }.getOrNull()
+        NotificationOpenInbox.offer(NotificationRouting.resolve(messageId, notifiedOwner, current))
         startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP))
         finish()
     }

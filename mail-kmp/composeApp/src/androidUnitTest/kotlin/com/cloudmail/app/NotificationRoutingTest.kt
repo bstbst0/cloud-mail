@@ -19,7 +19,7 @@ class NotificationRoutingTest {
     @Test fun validTapForCurrentOwnerOpensMessage() {
         val owner = NotificationRouting.currentOwner(secrets(session = session(7, future)))
         assertEquals("https://mail.example.com#7", owner)
-        assertEquals(42L, NotificationRouting.resolve(42, "https://mail.example.com#7", owner))
+        assertEquals(42L, NotificationRouting.resolve(42, "https://mail.example.com#7", owner)?.id)
     }
 
     @Test fun tapAfterSignOutDoesNotOpenMessage() {
@@ -51,11 +51,22 @@ class NotificationRoutingTest {
     }
 
     @Test fun inboxHandsOffExactlyOnce() {
-        NotificationOpenInbox.take()
-        NotificationOpenInbox.offer(42)
-        assertEquals(42L, NotificationOpenInbox.take())
+        val target = NotificationTarget(42, "https://mail.example.com#7")
+        NotificationOpenInbox.offer(target)
+        assertEquals(target, NotificationOpenInbox.take())
         assertNull(NotificationOpenInbox.take())
-        NotificationOpenInbox.offer(-1)
+        NotificationOpenInbox.offer(target)
+        NotificationOpenInbox.offer(null)
         assertNull(NotificationOpenInbox.take())
+    }
+
+    @Test fun pendingTargetExpiresWhenMailboxIdentityChangesDuringLoading() {
+        val target = NotificationTarget(42, "https://mail.example.com#7")
+        val state = AppState(serverUrl = "https://mail.example.com", session = Session("fixture", 7, "u7@example.com", future))
+        assertTrue(target.matches(state))
+        assertFalse(target.matches(state.copy(serverUrl = "https://other.example.com")))
+        assertFalse(target.matches(state.copy(session = null)))
+        assertFalse(target.matches(state.copy(session = state.session!!.copy(userId = 9))))
+        assertFalse(target.matches(state, nowSeconds = future))
     }
 }
