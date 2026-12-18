@@ -29,6 +29,61 @@ internal class TestPlatform(private val client: HttpClient, private val attachme
 class RepositoryTest {
     private val account = Account(1, "me@example.com")
     private fun page(messages:List<Message>, cursor:String="c1", reset:Boolean=false, more:Boolean=false) = SyncPage(messages,listOf(account),cursor,more,reset)
+    @Test fun interruptedInitialResetAndRejectedCursorReplaysStaySilentAcrossRestart() = runTest {
+        for (scenario in listOf("initial", "reset", "rejected")) {
+            val cursors = mutableListOf<String?>()
+            val client = HttpClient(testEngine { request ->
+                val cursor = request.url.parameters["cursor"]
+                cursors += cursor
+                if (cursor == "old" && scenario == "rejected") return@testEngine respond("", HttpStatusCode.Gone)
+                val next = when (cursor) {
+                    null, "old" -> page(listOf(Message(1, 1)), "partial", reset = scenario == "reset", more = true)
+                    "partial" -> page(listOf(Message(2, 1)), "complete")
+                    "complete" -> page(listOf(Message(3, 1)), "fresh")
+                    else -> error("Unexpected cursor")
+                }
+                respond("""{"code":200,"data":${MailJson.encodeToString(next)}}""")
+            })
+            val base = TestPlatform(client)
+            base.databaseDriver().use { driver ->
+                val platform = object : PlatformServices by base {
+                    override fun databaseDriver() = driver
+                }
+                fun open() = MailStore(platform).apply { owner = "device" }
+                fun repository(store: MailStore) = MailRepository(store) { ApiClient(client, "https://cloud.test") { "fixture" } }
+                val first = open()
+                if (scenario != "initial") first.merge(page(emptyList(), "old"))
+                assertFailsWith<CancellationException> { repository(first).sync { throw CancellationException("Interrupted") } }
+                val resumed = open()
+                assertTrue(resumed.replaying())
+                assertFalse(open().apply { owner = "different" }.replaying())
+                assertEquals("partial", resumed.cursor())
+                assertTrue(repository(resumed).sync().isEmpty())
+                assertEquals("partial", cursors.last())
+                assertFalse(open().replaying())
+                assertEquals(listOf(3L), repository(open()).sync().map { it.id })
+            }
+            client.close()
+        }
+    }
+
+    @Test fun arrivalsUseFinalAuthorizedStateOnlyOnceAcrossPages() = runTest {
+        val other = Account(2, "other@example.test")
+        val initial = listOf(account, other)
+        val pages = ArrayDeque(listOf(
+            SyncPage(listOf(Message(1, 1), Message(2, 1), Message(3, 1), Message(4, 2), Message(5, 1, folder = "sent")),
+                initial, "partial", true),
+            page(listOf(Message(2, 1, subject = "Updated", read = true), Message(3, 0, deleted = true)), "final")
+        ))
+        val client = HttpClient(testEngine {
+            respond("""{"code":200,"data":${MailJson.encodeToString(pages.removeFirst())}}""")
+        })
+        val store = MailStore(TestPlatform(client)).apply { owner = "device" }
+        store.merge(SyncPage(listOf(Message(1, 1)), initial, "previous", false))
+        val arrived = MailRepository(store) { ApiClient(client, "https://cloud.test") { "fixture" } }.sync()
+        assertEquals(listOf(Message(2, 1, subject = "Updated", read = true)), arrived)
+        client.close()
+    }
     @Test fun cursorAndMessageCommitTogetherAndOwnerIsolation() {
         val platform = TestPlatform(HttpClient(testEngine { error("Network unused") }))
         val store = MailStore(platform); store.owner="user-a"

@@ -150,6 +150,7 @@ class MailboxScaleTest {
                     result.getCompleted()
                 }
                 assertTrue(arrived.isEmpty(), "Polling existing mail produced a new-mail alert")
+                assertTrue(fixture.decryptions < 20, "A $operation poll decrypted ${fixture.decryptions} records")
             }
         }
     }

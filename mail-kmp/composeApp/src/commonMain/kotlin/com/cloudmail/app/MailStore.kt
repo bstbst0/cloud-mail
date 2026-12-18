@@ -35,6 +35,7 @@ class MailStore(private val platform: PlatformServices) {
     }
     fun settings() = all<Settings>("settings").firstOrNull() ?: Settings()
     fun cursor() = all<String>("cursor").firstOrNull()
+    fun replaying() = all<Boolean>("replay").firstOrNull() == true
     fun saveSettings(settings: Settings) = put("settings", "settings", settings)
     fun saveDraft(draft: Draft) = put("draft", draft.id, draft)
     fun deleteDraft(id: String) = db.cacheQueries.remove(owner, "draft", id)
@@ -42,16 +43,17 @@ class MailStore(private val platform: PlatformServices) {
     fun acknowledge(action: PendingAction, message: Message) = db.transaction { db.cacheQueries.remove(owner, "action", action.operationId); saveMessage(message) }
     fun dropAction(action: PendingAction) = db.cacheQueries.remove(owner, "action", action.operationId)
     fun saveMessage(message: Message) { var merged = if (message.deleted) message.copy(text = "", html = "", attachments = emptyList(), inlineAttachments = emptyList(), cachedHtmlSource = "") else message; pending().filter { it.messageId == message.id }.forEach { merged = applyAction(merged, it) }; put("message", message.id.toString(), merged) }
-    /** A sync page and its cursor commit together. Reset clears messages but preserves local intentions. */
-    fun merge(page: SyncPage) = db.transaction {
+    /** The page, cursor and notification suppression state commit together. */
+    fun merge(page: SyncPage, startReplay: Boolean = page.reset): List<Long> = db.transactionWithResult {
         // Keep the old ownership map until revoked intentions have been removed.
         // A reset otherwise erases the only account association of queued actions.
         // Normal pages need only their own prior bodies. Scan the mailbox only
         // when ownership actually changes, to remove revoked-account intentions.
-        val ownershipChanged = accounts().map { it.id }.toSet() != page.accounts.map { it.id }.toSet()
+        val priorAccounts = accounts()
+        val allowedAccounts = page.accounts.map { it.id }.toSet()
+        val ownershipChanged = priorAccounts.map { it.id }.toSet() != allowedAccounts
         val cachedMessages = if (ownershipChanged) summaries().associateBy { it.id }
             else page.messages.mapNotNull { message(it.id) }.associateBy { it.id }
-        val allowedAccounts = page.accounts.map { it.id }.toSet()
         val revokedIds = cachedMessages.values.filter { it.accountId !in allowedAccounts }.map { it.id }.toSet() +
             page.messages.filter { message ->
                 message.accountId !in allowedAccounts &&
@@ -61,9 +63,12 @@ class MailStore(private val platform: PlatformServices) {
         val queued = pending().groupBy { it.messageId }
         if (page.reset) db.cacheQueries.clearKind(owner, "message")
         revokedIds.forEach { db.cacheQueries.remove(owner, "message", it.toString()) }
-        db.cacheQueries.clearKind(owner, "account")
-        page.accounts.forEach { put("account", it.id.toString(), it) }
-        drafts().filter { it.accountId !in allowedAccounts }.forEach { deleteDraft(it.id) }
+        if (priorAccounts.toSet() != page.accounts.toSet()) {
+            db.cacheQueries.clearKind(owner, "account")
+            page.accounts.forEach { put("account", it.id.toString(), it) }
+        }
+        if (ownershipChanged) drafts().filter { it.accountId !in allowedAccounts }.forEach { deleteDraft(it.id) }
+        val inserted = mutableListOf<Long>()
         page.messages.forEach { message ->
             // Tombstones never receive optimistic overlays or retain mail content.
             // An ordinary deletion keeps only its still-authorized local account
@@ -77,9 +82,13 @@ class MailStore(private val platform: PlatformServices) {
                     else if (cached != null && cached.cachedHtmlSource == message.html && cached.cachedHtmlSource.isNotEmpty()) message.copy(html = cached.html, cachedHtmlSource = cached.cachedHtmlSource) else message
                 queued[message.id].orEmpty().forEach { merged = applyAction(merged, it) }
                 put("message", merged.id.toString(), merged)
+                if (cached == null && !merged.deleted) inserted += merged.id
             }
         }
         put("cursor", "cursor", page.cursor)
+        if (!page.hasMore) db.cacheQueries.remove(owner, "replay", "replay")
+        else if (startReplay) put("replay", "replay", true)
+        inserted
     }
     fun clear() = clearOwner(owner)
     fun clearOwner(owner: String) = db.cacheQueries.clearOwner(owner)
