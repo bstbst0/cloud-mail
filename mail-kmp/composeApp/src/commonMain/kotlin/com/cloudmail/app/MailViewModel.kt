@@ -6,6 +6,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.time.TimeSource
 
 class MailViewModel(private val platform: PlatformServices = createPlatformServices()) : ViewModel() {
     private val store = MailStore(platform)
@@ -149,9 +150,16 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 _state.update { it.copy(loading = true, error = null, syncProcessed = 0) }
                 try {
                     val initial = withContext(platform.cacheDispatcher) { store.cursor() == null }
+                    var published = 0
+                    var lastPublication = TimeSource.Monotonic.markNow()
                     val arrived = repository.sync { count ->
-                        _state.update { it.copy(syncProcessed = count) }
-                        if (initial && count in 1..10) publishCacheNow()
+                        val firstPages = count in 1..10 || (published < 100 && count >= 100)
+                        if (count > published && (firstPages || lastPublication.elapsedNow().inWholeMilliseconds >= 1_500)) {
+                            _state.update { it.copy(syncProcessed = count) }
+                            if (initial || count > 10) publishCacheNow()
+                            published = count
+                            lastPublication = TimeSource.Monotonic.markNow()
+                        }
                     }
                     currentCoroutineContext().ensureActive()
                     publishCacheNow()

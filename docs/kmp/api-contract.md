@@ -26,7 +26,7 @@ All properties present, non-null, arrays default empty. `inlineAttachments` meta
 | POST `/login` | `{email,password}` | `{token,userId,email,expiresAt}` (expiresAt Unix seconds) |
 | DELETE `/logout` | none | null; revokes current session |
 | GET `/accounts` | none | `List<Account>` (complete replacement) |
-| GET `/sync` | `cursor?`, `limit?` (1–50 requested; internal ceiling/default10) | `SyncPage` |
+| GET `/sync` | `cursor?`, `limit?` (positive, capped at 10), `batch?` (positive, capped at 90) | `SyncPage` |
 | GET `/messages` | `q?`, `from?`, `to?`, `cc?`, `bcc?`, `subject?`, `folder?` inbox/sent/starred, `accountId?`, `read?`, `starred?`, `hasAttachment?` true/false, `after?` ISO date, `before?` ISO date, `next?`, `limit?` | `{messages,next:String?}` |
 | GET `/messages/:id` | none | `Message` |
 | POST `/actions` | `{operationId,messageId,kind,value}` | `{operationId,message:Message}` |
@@ -60,4 +60,4 @@ New routes require migration `mail-worker/migrations/0001_app_v1.sql` after exis
 
 Private attachments require authenticated routes, including existing `/api/oss/*` and `/attachments/*`. Web needs authorized Blob fetch for those objects. Public custom R2/S3 domains must be disabled for attachments by operators before release. Public static background assets remain public. No production migration/deployment is performed during development.
 
-Capacity: v1 internally caps sync/search pages at10 even if request limit50; limit is an upper bound, follow pagination. This reduces peak memory for complete text+HTML without truncating content. Legacy pathological large bodies still require monitoring against D1 row/value limits (2MiB) and Worker memory budget.
+Search and default sync pages contain at most 10 events. Native clients request `limit=5&batch=90`. After two small initial pages the Worker may send more events for small messages. A metadata estimate of 16 KiB per message and 256 KiB per batch limits the number of complete bodies read together. Larger messages fall back to the regular page limit. The estimates exclude JSON overhead. Older Workers ignore the optional parameter. Always follow the returned cursor and `hasMore`. See [batch sizing and migration compatibility](sync-transport.md).

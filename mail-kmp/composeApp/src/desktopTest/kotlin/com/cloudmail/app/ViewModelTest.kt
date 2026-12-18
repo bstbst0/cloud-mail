@@ -19,6 +19,43 @@ class ViewModelTest {
     }).also { viewModels += it }
     @BeforeTest fun prepareMain() { Dispatchers.setMain(UnconfinedTestDispatcher()) }
     @AfterTest fun restoreMain() { viewModels.forEach { it.dispose() }; viewModels.clear(); Dispatchers.resetMain() }
+    @Test fun fullFirstBatchCanBeReadWhileTheNextPageIsStillLoading() = runTest {
+        val finish = CompletableDeferred<Unit>()
+        val account = Account(1, "reader@example.invalid")
+        val client = HttpClient(testEngine { request ->
+            val data = if (request.url.encodedPath.endsWith("/login")) {
+                MailJson.encodeToString(Session("fixture", 1, account.email, 4_000_000_000))
+            } else {
+                assertEquals("5", request.url.parameters["limit"])
+                assertEquals("90", request.url.parameters["batch"])
+                val offset = request.url.parameters["cursor"]?.toInt() ?: 0
+                val end = when (offset) {
+                    0, 5 -> offset + 5
+                    10 -> 100
+                    100 -> { finish.await(); 101 }
+                    else -> error("Unexpected cursor")
+                }
+                val rows = (offset + 1..end).map { Message(it.toLong(), 1, text = "Synthetic message $it") }
+                MailJson.encodeToString(SyncPage(rows, listOf(account), end.toString(), end < 101, offset == 0))
+            }
+            respond("""{"code":200,"data":$data}""")
+        })
+        val vm = newViewModel(TestPlatform(client))
+        try {
+            vm.login("https://cloud.test", account.email, "fixture")
+            runCurrent()
+            assertTrue(vm.state.value.loading)
+            assertEquals(100, vm.state.value.messages.size)
+            assertEquals(100L, vm.state.value.messages.first().id)
+            finish.complete(Unit)
+            runCurrent()
+            assertFalse(vm.state.value.loading)
+            assertEquals(101, vm.state.value.messages.size)
+        } finally {
+            vm.dispose()
+        }
+    }
+
     @Test fun newMessagesUseTheSelectedAddressAndKeepOtherDraftsSeparate() = runTest {
         val accounts = listOf(Account(1, "home@example.com"), Account(2, "work@example.com"))
         val picked = CompletableDeferred<List<OutgoingAttachment>>()
