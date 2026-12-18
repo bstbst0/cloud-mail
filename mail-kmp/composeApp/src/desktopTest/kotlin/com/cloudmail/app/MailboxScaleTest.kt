@@ -59,6 +59,7 @@ class MailboxScaleTest {
                     checkReads(fixture, size)
                     checkPolling(fixture, size, scheduler)
                     checkOfflineViewModel(fixture, size, scheduler)
+                    checkWarmUpdates(fixture, size)
                 }
             }
         } finally {
@@ -194,6 +195,26 @@ class MailboxScaleTest {
             model.dispose()
             scheduler.runCurrent()
         }
+    }
+
+    private fun checkWarmUpdates(fixture: MailboxScaleFixture, size: Int) {
+        val store = MailStore(fixture).apply { owner = OWNER }
+        val id = size.toLong()
+        val original = message(size, revised = true)
+        val action = PendingAction("unstar-$size", id, "star", false)
+        val updated = original.copy(starred = false)
+        val before = store.mailbox()
+        val after = fixture.measure("unstar_and_acknowledge") {
+            store.queue(action, updated)
+            val optimistic = store.mailbox()
+            store.acknowledge(action, updated)
+            optimistic to store.mailbox()
+        }
+        assertTrue(before.getValue(id).starred)
+        assertEquals(updated.summary(), after.first[id])
+        assertEquals(updated.summary(), after.second[id])
+        assertEquals(size, after.second.size)
+        assertTrue(fixture.decryptions < 20, "Updating one star decrypted ${fixture.decryptions} records")
     }
 
     private companion object {

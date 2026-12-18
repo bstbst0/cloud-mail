@@ -1,5 +1,6 @@
 package com.cloudmail.app
 
+import app.cash.sqldelight.TransactionCallbacks
 import com.cloudmail.db.MailDatabase
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.encodeToString
@@ -110,18 +111,36 @@ class MailStore(private val platform: PlatformServices) {
     fun saveSettings(settings: Settings) = put("settings", "settings", settings)
     fun saveDraft(draft: Draft) = put("draft", draft.id, draft)
     fun deleteDraft(id: String) = db.cacheQueries.remove(owner, "draft", id)
+    // Compare the database token within the write transaction. An external writer
+    // invalidates the entire snapshot, even if we are only changing one preview.
+    private fun currentIndex() = index.value?.takeIf {
+        it.generation == generation && it.revision.contentEquals(db.cacheQueries.mailboxRevision(owner).executeAsOneOrNull())
+    }
+
+    private fun TransactionCallbacks.markChanged(prior: SummaryIndex?, changes: List<Message>?) {
+        db.cacheQueries.markMailboxChanged(owner)
+        if (prior == null || changes == null) return
+        val revision = db.cacheQueries.mailboxRevision(owner).executeAsOne()
+        val updated = SummaryIndex(prior.generation, revision, prior.rows, SummaryPage(changes, prior.pending))
+        afterCommit { index.compareAndSet(prior, updated) }
+    }
+
+    private fun TransactionCallbacks.writeMessage(message: Message) {
+        val prior = currentIndex()
+        put("message", message.id.toString(), message)
+        markChanged(prior, prior?.let { listOf(message.summary()) })
+    }
+
     fun queue(action: PendingAction, optimistic: Message) = db.transaction {
         put("action", action.operationId, action.copy(sequence = (pending().maxOfOrNull { it.sequence } ?: 0) + 1))
-        put("message", optimistic.id.toString(), optimistic)
-        db.cacheQueries.markMailboxChanged(owner)
+        writeMessage(optimistic)
     }
     fun acknowledge(action: PendingAction, message: Message) = db.transaction { db.cacheQueries.remove(owner, "action", action.operationId); saveMessage(message) }
     fun dropAction(action: PendingAction) = db.cacheQueries.remove(owner, "action", action.operationId)
     fun saveMessage(message: Message) = db.transaction {
         var merged = if (message.deleted) message.tombstone() else message
         pending().filter { it.messageId == message.id }.forEach { merged = applyAction(merged, it) }
-        put("message", message.id.toString(), merged)
-        db.cacheQueries.markMailboxChanged(owner)
+        writeMessage(merged)
     }
     /** The page, cursor and notification suppression state commit together. */
     fun merge(page: SyncPage, startReplay: Boolean = page.reset, trackArrivals: Boolean = false) = db.transaction {
@@ -132,11 +151,7 @@ class MailStore(private val platform: PlatformServices) {
         val priorAccounts = accounts()
         val allowedAccounts = page.accounts.map { it.id }.toSet()
         val ownershipChanged = priorAccounts.map { it.id }.toSet() != allowedAccounts
-        // Only extend a snapshot of exactly the database version this transaction started with.
-        val prior = index.value?.takeIf {
-            !page.reset && !ownershipChanged && page.messages.isNotEmpty() && it.generation == generation &&
-                it.revision.contentEquals(db.cacheQueries.mailboxRevision(owner).executeAsOneOrNull())
-        }
+        val prior = if (!page.reset && !ownershipChanged && page.messages.isNotEmpty()) currentIndex() else null
         val changes = prior?.let { mutableListOf<Message>() }
         val cachedMessages = if (ownershipChanged) summaries().associateBy { it.id }
             else page.messages.mapNotNull { message(it.id) }.associateBy { it.id }
@@ -174,12 +189,7 @@ class MailStore(private val platform: PlatformServices) {
                 if (cached == null && !merged.deleted) inserted += merged.id
             }
         }
-        if (page.reset || revokedIds.isNotEmpty() || page.messages.isNotEmpty()) db.cacheQueries.markMailboxChanged(owner)
-        if (prior != null && changes != null) {
-            val revision = db.cacheQueries.mailboxRevision(owner).executeAsOne()
-            val updated = SummaryIndex(prior.generation, revision, prior.rows, SummaryPage(changes, prior.pending))
-            afterCommit { index.compareAndSet(prior, updated) }
-        }
+        if (page.reset || revokedIds.isNotEmpty() || page.messages.isNotEmpty()) markChanged(prior, changes)
         put("cursor", "cursor", page.cursor)
         if (startReplay) db.cacheQueries.clearKind(owner, "arrival")
         if (!page.hasMore || startReplay) put("replay", "replay", page.hasMore)

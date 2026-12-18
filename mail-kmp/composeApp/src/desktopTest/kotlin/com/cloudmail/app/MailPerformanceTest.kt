@@ -9,6 +9,48 @@ import io.ktor.http.headersOf
 import kotlin.test.*
 
 class MailPerformanceTest {
+    @Test fun localActionsAndDetailUpdatesKeepCommittedMailPreviewsWarm() {
+        HttpClient(testEngine { error("Offline test") }).use { client ->
+            var decryptions = 0
+            val base = TestPlatform(client)
+            val platform = object : PlatformServices by base {
+                override fun decrypt(bytes: ByteArray): ByteArray {
+                    decryptions++
+                    return base.decrypt(bytes)
+                }
+            }
+            val store = MailStore(platform).apply { owner = "synthetic" }
+            val accounts = listOf(Account(1, "reader@example.invalid"))
+            val messages = (1L..1_000L).map { Message(it, 1, subject = "Letter $it") }
+            store.merge(SyncPage(messages, accounts, "first", false, reset = true))
+            val original = store.mailbox()
+            val target = messages.last()
+            val read = PendingAction("read-1000", target.id, "read", true)
+            val star = PendingAction("star-1000", target.id, "star", true)
+            decryptions = 0
+            store.queue(read, target.copy(read = true))
+            val marked = store.mailbox()
+            store.queue(star, target.copy(read = true, starred = true))
+            store.acknowledge(read, target.copy(read = true))
+            val starred = store.mailbox()
+            store.saveMessage(target.copy(subject = "Revised", read = true, html = "<p>Body</p>"))
+            val revised = store.mailbox()
+            store.acknowledge(star, target.copy(deleted = true))
+            val deleted = store.mailbox()
+            assertFalse(original.getValue(target.id).read)
+            assertTrue(marked.getValue(target.id).read)
+            assertFalse(marked.getValue(target.id).starred)
+            assertTrue(starred.getValue(target.id).starred)
+            assertEquals("Revised", revised.getValue(target.id).subject)
+            assertTrue(revised.getValue(target.id).html.isEmpty())
+            assertTrue(revised.getValue(target.id).starred)
+            assertTrue(deleted.getValue(target.id).deleted)
+            assertEquals("", deleted.getValue(target.id).subject)
+            assertEquals(1_000, deleted.size)
+            assertTrue(decryptions < 20, "Warm updates decrypted $decryptions records")
+        }
+    }
+
     @Test fun incrementalPageDoesNotDecryptTheWholeMailboxAndSummariesBoundRetainedBodies() {
         val client = HttpClient(testEngine { error("Network unused") })
         var decryptions = 0
