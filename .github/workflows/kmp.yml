@@ -67,11 +67,16 @@ jobs:
           validate-wrappers: true
       - name: Tests and installable APK
         working-directory: mail-kmp
-        run: ./gradlew --no-daemon --dependency-verification=strict :composeApp:testDebugUnitTest :composeApp:lintDebug :composeApp:assembleDebug
+        run: ./gradlew --no-daemon --dependency-verification=strict :composeApp:testDebugUnitTest :composeApp:lintDebug :composeApp:assembleDebug :composeApp:assembleDebugAndroidTest
       - uses: actions/upload-artifact@v4
         with:
           name: cloud-mail-debug-apk
           path: mail-kmp/composeApp/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloud-mail-android-test-apk
+          path: mail-kmp/composeApp/build/outputs/apk/androidTest/debug/*.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
@@ -92,6 +97,10 @@ jobs:
         with:
           name: cloud-mail-debug-apk
           path: android-artifact
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloud-mail-android-test-apk
+          path: android-artifact
       - name: Enable emulator hardware acceleration
         run: sudo chmod 666 /dev/kvm
       - uses: reactivecircus/android-emulator-runner@v2
@@ -101,7 +110,9 @@ jobs:
           arch: x86_64
           profile: pixel_2
           disable-animations: true
-          script: bash mail-kmp/scripts/android-startup-smoke.sh android-artifact/composeApp-debug.apk
+          script: |
+            bash mail-kmp/scripts/android-startup-smoke.sh android-artifact/composeApp-debug.apk
+            bash mail-kmp/scripts/android-cache-test.sh android-artifact/composeApp-debug-androidTest.apk
       - uses: actions/upload-artifact@v4
         if: always()
         with:

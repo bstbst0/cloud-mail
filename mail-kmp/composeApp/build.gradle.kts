@@ -9,6 +9,9 @@ plugins {
 }
 val configuredServerUrl = providers.gradleProperty("cloudMailServerUrl").orElse("")
 val allowLocalHttp = providers.gradleProperty("cloudMailAllowLocalHttp").map { it == "true" }.orElse(false)
+val testFramework = androidComponents.sdkComponents.sdkDirectory.map {
+    it.file("platforms/android-35/optional/android.test.base.jar")
+}
 fun quotedBuildString(value: String): String = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\""
 
 // Simulator entitlements belong in Mach-O sections, not the host macOS signature.
@@ -53,6 +56,9 @@ kotlin {
         }
         commonTest.dependencies { implementation(kotlin("test")); implementation(libs.coroutines.test); implementation(libs.ktor.mock) }
         androidMain.dependencies { implementation(libs.androidx.core); implementation(libs.ktor.okhttp); implementation(libs.sqlite.android); implementation(libs.androidx.activity); implementation(libs.androidx.work) }
+        val androidInstrumentedTest by getting {
+            dependencies { compileOnly(files(testFramework)) }
+        }
         iosMain.dependencies { implementation(libs.ktor.darwin); implementation(libs.sqlite.native) }
         val desktopTest by getting { dependencies { implementation(compose.desktop.uiTestJUnit4); implementation(compose.desktop.currentOs); implementation(libs.sqlite.desktop) } }
         val desktopMain by getting { dependencies { implementation(compose.desktop.currentOs); implementation(libs.ktor.cio); implementation(libs.sqlite.desktop); implementation(libs.jna.platform); implementation(libs.coroutines.swing) } }
