@@ -216,8 +216,12 @@ async function mutate(c, userId, id, { version, operationId }, draft) {
     if (!row.unused || (row.version ?? 0) !== version || (row.draft_id && row.body === null) || !draft) {
         throw new BizError('Draft version or operation conflict', 409);
     }
-    if (!row.allowed) throw new BizError('Draft account or reply not found', 404);
+    if (!row.allowed) {
+        c.header('X-Cloud-Mail-Error', 'draft_target_missing');
+        throw new BizError('Draft account or reply not found', 404);
+    }
     if (id.startsWith('d2_') && !row.current_generation) {
+        c.header('X-Cloud-Mail-Error', 'draft_generation_expired');
         throw new BizError('Draft creation window expired. Refresh the active draft list.', 409);
     }
     throw new BizError('Draft storage quota exceeded', 413);

@@ -109,8 +109,29 @@ class MailStore(private val platform: PlatformServices) {
     // Keep that first continuation silent, then record completion explicitly.
     fun replaying() = all<Boolean>("replay").firstOrNull() ?: (cursor() != null)
     fun saveSettings(settings: Settings) = put("settings", "settings", settings)
-    fun saveDraft(draft: Draft) = put("draft", draft.id, draft)
-    fun deleteDraft(id: String) = db.cacheQueries.remove(owner, "draft", id)
+    internal fun draftLinks() = all<DraftLink>("draft-link")
+    internal fun draftLink(id: String): DraftLink? = one("draft-link", id)
+    internal fun linkDraft(link: DraftLink) = put("draft-link", link.localId, link)
+    internal fun unlinkDraft(id: String) = db.cacheQueries.remove(owner, "draft-link", id)
+    internal fun <T> draftTransaction(block: () -> T) = db.transactionWithResult { block() }
+    internal fun writeDraft(draft: Draft) = put("draft", draft.id, draft)
+    fun saveDraft(draft: Draft) = db.transaction {
+        writeDraft(draft)
+        draftLink(draft.id)?.takeUnless { it.dirty }?.let { linkDraft(it.copy(dirty = true)) }
+    }
+    fun deleteDraft(id: String) = db.transaction {
+        db.cacheQueries.remove(owner, "draft", id)
+        unlinkDraft(id)
+    }
+    internal fun discardDraft(id: String) = db.transaction {
+        db.cacheQueries.remove(owner, "draft", id)
+        // Keep just the conditional delete and any in-flight PUT identity, never discarded content.
+        draftLink(id)?.let { link ->
+            linkDraft(link.copy(upload = null, discardedUploadId = link.upload?.operationId,
+                deleteId = link.deleteId ?: platform.randomId()))
+        }
+    }
+
     // Compare the database token within the write transaction. An external writer
     // invalidates the entire snapshot, even if we are only changing one preview.
     private fun currentIndex() = index.value?.takeIf {
@@ -168,7 +189,14 @@ class MailStore(private val platform: PlatformServices) {
             db.cacheQueries.clearKind(owner, "account")
             page.accounts.forEach { put("account", it.id.toString(), it) }
         }
-        if (ownershipChanged) drafts().filter { it.accountId !in allowedAccounts }.forEach { deleteDraft(it.id) }
+        if (ownershipChanged) {
+            drafts().filter { it.accountId !in allowedAccounts }.forEach { deleteDraft(it.id) }
+            draftLinks().filter { it.accountId !in allowedAccounts ||
+                (it.upload != null && it.upload.draft.accountId !in allowedAccounts) }.forEach { link ->
+                draft(link.localId)?.let { writeDraft(it.copy(needsReview = true)) }
+                unlinkDraft(link.localId)
+            }
+        }
         val inserted = mutableListOf<Long>()
         page.messages.forEach { message ->
             // Tombstones never receive optimistic overlays or retain mail content.

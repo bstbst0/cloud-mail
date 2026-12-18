@@ -62,6 +62,11 @@ describe('Draft synchronization and conditional claims', () => {
         checkStatus(await put({ ...sample, id: 'another' }), 409);
         checkStatus(await put(sample, 1, 'create-1'), 409);
         checkStatus(await remove(1, 'create-1'), 409);
+        const conflict = await raw(path + '/' + sample.id, tokens[1], 'PUT', {
+            draft: sample, version: 0, operationId: 'other-create',
+        });
+        expect(conflict.status).toBe(409);
+        expect(conflict.headers.get('X-Cloud-Mail-Error')).toBeNull();
         const update = await put(sample, 1, 'revision-2');
         checkStatus(update, 200);
         expect(await put(sample, 1, 'revision-2')).toEqual(update);
@@ -430,11 +435,24 @@ describe('Draft quotas', () => {
         checkStatus(await request(path + '/' + old.id, tokens[1]), 404);
         checkStatus(await put(old, 0, 'create-deleted'), 409);
         checkStatus(await put(old, 0, 'delayed-retry'), 409);
+        const expired = await raw(path + '/' + old.id, tokens[1], 'PUT', {
+            draft: old, version: 0, operationId: 'expired-create',
+        });
+        expect(expired.status).toBe(409);
+        expect(expired.headers.get('X-Cloud-Mail-Error')).toBe('draft_generation_expired');
         checkStatus(await put(live, 1, 'edit-still-live'), 200);
         const next = await active();
         expect(next.createPrefix).not.toBe(createPrefix);
         expect(next.drafts).toEqual([{ id: live.id, version: 2 }]);
         checkStatus(await put({ ...old, id: next.createPrefix + 'fresh' }, 0, 'fresh-operation'), 200);
+    });
+
+    it('distinguishes an unavailable reply target from an unavailable draft endpoint', async () => {
+        const invalid = await raw(path + '/' + sample.id, tokens[1], 'PUT', {
+            draft: { ...sample, replyToId: 21 }, version: 0, operationId: 'missing-reply',
+        });
+        expect(invalid.status).toBe(404);
+        expect(invalid.headers.get('X-Cloud-Mail-Error')).toBe('draft_target_missing');
     });
 
     it('rate limits only the caller, returns Retry-After and resets expired buckets', async () => {

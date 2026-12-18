@@ -158,6 +158,26 @@ class UiSmokeTest {
             kotlin.test.assertEquals(top, row.fetchSemanticsNode().positionInRoot.y)
         }
 
+    @Test fun compactComposerExplainsWhyANewerDraftWasKept() = runDesktopComposeUiTest(width = 420, height = 780) {
+        val vm = MailViewModel(UiPlatform())
+        val draft = Draft("newer", 1, to = "team@example.invalid", subject = "Project update",
+            text = "The meeting is now on Thursday.", keptNewerVersion = true)
+        val state = AppState(accounts = listOf(Account(1, "reader@example.invalid")),
+            composer = draft, drafts = listOf(draft), syncDrafts = true, linkedDrafts = setOf(draft.id))
+        setContent {
+            DisposableEffect(vm) { onDispose { vm.dispose() } }
+            Composer(draft, state, vm) {}
+        }
+        onNodeWithText("Newer version kept").assertIsDisplayed()
+        onNodeWithText("Another device saved changes", substring = true).assertIsDisplayed()
+        onNodeWithText(draft.subject).assertIsDisplayed()
+        screenshot("newer-draft-compact")
+        onNodeWithText("Discard draft").performClick()
+        onNodeWithText("Newer edits on another device will be kept.", substring = true).assertIsDisplayed()
+        onNodeWithText("Keep editing").performClick()
+        onNodeWithText(draft.subject).assertIsDisplayed()
+    }
+
     @Test fun compactLoginReadComposeAndSettings() = runDesktopComposeUiTest(width = 420, height = 780) {
         val platform = UiPlatform()
         val vm = MailViewModel(platform)
@@ -199,7 +219,8 @@ class UiSmokeTest {
         onNodeWithText("Subject").performTextInput("Saved text")
         onNodeWithText("Send").performClick()
         waitUntil(timeoutMillis = 10_000) { vm.state.value.composer?.sendStatus == "uncertain" }
-        onNodeWithText("Check delivery").assertIsEnabled().performClick()
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.offline }
+        onNodeWithText("Reconnect").assertIsEnabled().performClick()
         waitUntil(timeoutMillis = 10_000) { vm.state.value.composer?.sendStatus == "missing" }
         onNodeWithText("Retry send").assertIsEnabled()
         onNodeWithText("Discard draft").assertIsNotEnabled()
@@ -211,6 +232,49 @@ class UiSmokeTest {
         onNodeWithText("Discard draft").assertIsEnabled()
         onNodeWithText("Saved text").performTextReplacement("Revised")
         onNodeWithText("Revised").assertExists()
+    }
+
+    @Test fun uncertainDeliveryNeedsConfirmationBeforeCopyOrRemoval() = runDesktopComposeUiTest(width = 420, height = 780) {
+        val platform = UiPlatform()
+        val vm = MailViewModel(platform)
+        setContent { Box(Modifier.requiredSize(420.dp, 780.dp)) { TestApp(vm) } }
+        vm.login("https://fixture.example", "reader@example.com", "test-only-password")
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
+        vm.compose()
+        onNodeWithText("To").performTextInput("recipient@example.invalid")
+        onNodeWithText("Subject").performTextInput("Original")
+        onNodeWithText("Send").performClick()
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.composer?.sendStatus == "uncertain" }
+        onNodeWithText("Make a copy").assertDoesNotExist()
+        platform.uncertain = true
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.offline }
+        onNodeWithText("Reconnect").performClick()
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.composer?.serverUncertain == true }
+        val original = requireNotNull(vm.state.value.composer)
+        platform.uncertain = false
+        onNodeWithText("Check delivery").performClick()
+        waitUntil(timeoutMillis = 10_000) { !vm.state.value.sending && vm.state.value.error != null }
+        assertEquals(original, vm.state.value.composer)
+        platform.uncertain = true
+        onNodeWithText("Check delivery").performClick()
+        waitUntil(timeoutMillis = 10_000) { !vm.state.value.sending && vm.state.value.error == null }
+        onNodeWithText("Retry send").assertDoesNotExist()
+        screenshot("delivery-uncertain-compact")
+        onNodeWithText("Make a copy").assertIsDisplayed().performClick()
+        onNodeWithText("Cancel").performClick()
+        assertEquals(listOf(original), vm.state.value.drafts)
+        onNodeWithText("Make a copy").performClick()
+        onNodeWithText("Create copy").performClick()
+        onNodeWithText("Original").performTextReplacement("Corrected")
+        onNodeWithText("Save & close").performClick()
+        assertEquals(2, vm.state.value.drafts.size)
+        vm.openDraft(original)
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.composer == original }
+        onNodeWithText("Remove local draft").performClick()
+        onNodeWithText("Remove").performClick()
+        assertEquals("Corrected", vm.state.value.drafts.single().subject)
+        assertEquals(null, vm.state.value.drafts.single().operationId)
+        assertEquals(1, platform.sendAttempts)
     }
 
     @Test fun failedForwardKeepsSendLockedUntilFilesAreExplicitlyOmitted() = runDesktopComposeUiTest(width = 420, height = 780) {
@@ -379,6 +443,8 @@ private fun TestApp(vm: MailViewModel) {
 
 /** Deliberately isolated test account; no production mailbox or network is used. */
 private class UiPlatform(private val loginFailure: Boolean = false) : PlatformServices {
+    @Volatile var uncertain = false
+    @Volatile var sendAttempts = 0
     @Volatile var failNetwork = false
     @Volatile var remoteRead = false
     private val values = mutableMapOf<String, String>()
@@ -394,12 +460,18 @@ private class UiPlatform(private val loginFailure: Boolean = false) : PlatformSe
             request.url.encodedPath.endsWith("/sync") -> MailJson.encodeToString(SyncPage(listOf(message.copy(read = remoteRead)), listOf(account), "fixture-cursor", false))
             request.url.encodedPath.endsWith("/messages/1") -> MailJson.encodeToString(message.copy(read = remoteRead))
             request.url.encodedPath.endsWith("/messages") -> MailJson.encodeToString(MessagePage(listOf(message.copy(read = remoteRead))))
-            request.url.encodedPath.endsWith("/send") -> throw java.io.IOException("Simulated interrupted send")
+            request.url.encodedPath.endsWith("/send") -> {
+                sendAttempts++
+                throw java.io.IOException("Simulated interrupted send")
+            }
             request.url.encodedPath.endsWith("/send/release") -> {
                 val body = MailJson.decodeFromString<Map<String, String>>((request.body as io.ktor.http.content.TextContent).text)
                 MailJson.encodeToString(SendResult(body.getValue("operationId"), "failed"))
             }
-            request.url.encodedPath.contains("/send/") -> return@MockEngine respond("", HttpStatusCode.NotFound)
+            request.url.encodedPath.contains("/send/") -> {
+                if (!uncertain) return@MockEngine respond("", HttpStatusCode.NotFound)
+                MailJson.encodeToString(SendResult(request.url.encodedPath.substringAfterLast('/'), "uncertain"))
+            }
             request.url.encodedPath.endsWith("/actions") -> { remoteRead = true; MailJson.encodeToString(ActionResult("fixture-operation", message.copy(read = remoteRead))) }
             else -> "{}"
         }

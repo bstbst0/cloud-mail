@@ -33,8 +33,10 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
     val editable = !state.sending && draft.operationId == null
     val contacts = if (editable && !fromMenu && !discard) rememberRecipientContacts(state, draft.accountId) else emptyList()
     val pendingFiles = draft.pendingForwardAttachments.isNotEmpty()
+    val paused = !state.syncDrafts && draft.id in state.linkedDrafts && draft.operationId == null
     val canSend = !state.sending && !pendingFiles && !state.preparingAttachments &&
-        (draft.operationId != null || (!state.offline && draft.to.isNotBlank() && draft.accountId > 0))
+        (draft.operationId != null || (!state.offline && !draft.needsReview && !paused &&
+            draft.to.isNotBlank() && draft.accountId > 0))
     DisposableEffect(Unit) { onDispose { onEditing(false) } }
     fun saveRich(next: RichText) { rich = next; vm.updateDraft(draft.copy(text = next.text, html = next.html())) }
     Dialog(onDismissRequest = { if (!state.sending) vm.closeComposer() }, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = !state.sending, dismissOnClickOutside = !state.sending)) {
@@ -54,7 +56,12 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                             if (state.sending) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                             else Icon(if (draft.operationId != null) Icons.Default.Refresh else Icons.AutoMirrored.Filled.Send, null, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text(if (state.sending) "Please wait…" else if (draft.operationId != null) "Check delivery" else "Send")
+                            Text(when {
+                                state.sending -> "Please wait…"
+                                draft.operationId == null -> "Send"
+                                state.offline -> "Reconnect"
+                                else -> "Check delivery"
+                            })
                         }
                     }
                     Column(Modifier.padding(12.dp)) {
@@ -67,7 +74,7 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                                     else -> "New message"
                                 }
                                 Text(title, style = MaterialTheme.typography.titleLarge)
-                                Text(if (state.preparingAttachments) "Preparing attachments…" else "Draft saved automatically",
+                                Text(if (state.preparingAttachments) "Preparing attachments…" else draft.saveLabel(state),
                                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             if (!compact) sendAction()
@@ -80,6 +87,30 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (draft.operationId != null || draft.sendStatus == "failed") {
                         DeliveryStatus(draft, state, vm)
+                    }
+                    if (draft.keptNewerVersion && !draft.needsReview && draft.operationId == null) {
+                        Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.tertiaryContainer) {
+                            Text("Another device saved changes. You discarded the older version of this draft.",
+                                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
+                        }
+                    }
+                    if (draft.needsReview) {
+                        Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.tertiaryContainer) {
+                            Column(Modifier.padding(16.dp)) {
+                                Text("Review this copy", style = MaterialTheme.typography.titleSmall)
+                                Text(if (draft.missingReply)
+                                    "The original message is unavailable. Keep the text and recipients in a new message without the reply link."
+                                else "The original changed, was deleted or may have been sent elsewhere. Check Sent before keeping a new draft.",
+                                    style = MaterialTheme.typography.bodyMedium)
+                                TextButton(onClick = vm::keepDraftCopy) {
+                                    Text(if (draft.missingReply) "Keep as new message" else "Keep as new draft")
+                                }
+                            }
+                        }
+                    } else if (paused) {
+                        Text("Resume draft sync in Settings before sending this shared draft.", style = MaterialTheme.typography.bodyMedium)
+                    } else if (state.syncDrafts && !draft.localFilesOrForward) {
+                        state.draftSyncError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                     }
                     Box {
                         OutlinedButton(
@@ -178,7 +209,31 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
             }
         }
     }
-    if (discard) AlertDialog(onDismissRequest = { discard = false }, title = { Text("Discard this draft?") }, text = { Text("The saved message and its attachments will be removed from this device.") }, confirmButton = { TextButton(onClick = { discard = false; vm.discardDraft() }) { Text("Discard", color = MaterialTheme.colorScheme.error) } }, dismissButton = { TextButton(onClick = { discard = false }) { Text("Keep editing") } })
+    if (discard) AlertDialog(
+        onDismissRequest = { discard = false },
+        title = { Text("Discard this draft?") },
+        text = {
+            Text(if (draft.id in state.linkedDrafts || (state.syncDrafts && !draft.needsReview && !draft.localFilesOrForward))
+                "The next sync will remove this draft from your devices. Newer edits on another device will be kept."
+            else "The saved message and its attachments will be removed from this device.")
+        },
+        confirmButton = { TextButton(onClick = { discard = false; vm.discardDraft() }) { Text("Discard", color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton(onClick = { discard = false }) { Text("Keep editing") } }
+    )
+}
+
+internal fun Draft.saveLabel(state: AppState) = when {
+    needsReview -> "Local copy · Review needed"
+    serverUncertain -> "Delivery unconfirmed"
+    sendStatus == "missing" -> "Delivery needs attention"
+    operationId != null -> "Delivery pending"
+    keptNewerVersion -> "Newer version kept"
+    !state.syncDrafts && id in state.linkedDrafts -> "Draft sync paused"
+    localFilesOrForward || !state.syncDrafts -> "Saved on this device"
+    id in state.syncedDrafts -> "Draft synced"
+    state.syncingDrafts -> "Syncing draft…"
+    state.drafts.none { it.id == id } -> "Drafts sync automatically"
+    else -> "Saved here · Sync pending"
 }
 
 @Composable
@@ -194,15 +249,45 @@ private fun DeliveryStatus(draft: Draft, state: AppState, vm: MailViewModel) {
     Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(message, style = MaterialTheme.typography.bodyMedium)
-            if (draft.operationId != null) state.error?.let {
+            if (draft.operationId != null && state.offline) {
+                Text("You’re offline. Reconnect to check delivery. This won’t resend the message.",
+                    style = MaterialTheme.typography.bodySmall)
+            } else if (draft.operationId != null) state.error?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
-            if (missing) {
+            if (draft.serverUncertain && draft.operationId != null) {
+                UncertainDeliveryActions(draft.operationId, vm)
+            } else if (missing) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = vm::retryMissingSend) { Text("Retry send") }
-                    TextButton(onClick = vm::releaseMissingSend) { Text("Return to editing") }
+                    Button(onClick = vm::retryMissingSend, enabled = !state.offline) { Text("Retry send") }
+                    TextButton(onClick = vm::releaseMissingSend, enabled = !state.offline) { Text("Return to editing") }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun UncertainDeliveryActions(operationId: String, vm: MailViewModel) {
+    var confirmCopy by remember(operationId) { mutableStateOf<Boolean?>(null) }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextButton(onClick = { confirmCopy = true }) { Text("Make a copy") }
+        TextButton(onClick = { confirmCopy = false }) { Text("Remove local draft") }
+    }
+    val copy = confirmCopy ?: return
+    AlertDialog(
+        onDismissRequest = { confirmCopy = null },
+        title = { Text(if (copy) "Create an editable copy?" else "Remove this local draft?") },
+        text = {
+            Text(if (copy) "The original may have arrived. Check Sent or ask the recipient before sending a copy. You can still check delivery on the original draft."
+            else "The original may still arrive. Removing this draft and its attachments ends delivery checks on this device.")
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                confirmCopy = null
+                vm.reviewUncertainSend(operationId, makeCopy = copy)
+            }) { Text(if (copy) "Create copy" else "Remove") }
+        },
+        dismissButton = { TextButton(onClick = { confirmCopy = null }) { Text("Cancel") } }
+    )
 }
