@@ -134,6 +134,30 @@ class UiSmokeTest {
             onNodeWithText("Reply").assertIsDisplayed()
         }
 
+    @Test fun mailboxKeepsTheVisibleRowWhenLargePagesArriveDuringScroll() =
+        runDesktopComposeUiTest(width = 420, height = 780) {
+            val vm = MailViewModel(UiPlatform())
+            fun mailbox(size: Int) = AppState(
+                accounts = listOf(Account(1, "reader@example.com")),
+                loading = true, syncProcessed = size,
+                messages = (size downTo 1).map {
+                    Message(it.toLong(), 1, "sender@example.com", "Sender", "Letter $it", "A short message")
+                }
+            )
+            val state = mutableStateOf(mailbox(100))
+            setContent {
+                DisposableEffect(vm) { onDispose { vm.dispose() } }
+                MailWorkspace(state.value, vm)
+            }
+            onNode(hasScrollToIndexAction()).performScrollToIndex(38)
+            val row = onNodeWithText("Letter 61").assertIsDisplayed()
+            val top = row.fetchSemanticsNode().positionInRoot.y
+            runOnIdle { state.value = mailbox(640) }
+            waitForIdle()
+            row.assertIsDisplayed()
+            kotlin.test.assertEquals(top, row.fetchSemanticsNode().positionInRoot.y)
+        }
+
     @Test fun compactLoginReadComposeAndSettings() = runDesktopComposeUiTest(width = 420, height = 780) {
         val platform = UiPlatform()
         val vm = MailViewModel(platform)
