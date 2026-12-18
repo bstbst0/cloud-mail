@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { fetchMock } from 'cloudflare:test';
+import { env, fetchMock } from 'cloudflare:test';
 import { setup, request } from './fixtures';
 
 // Regression coverage for the web (Vue) client login and mailbox flow against
@@ -9,6 +9,28 @@ beforeEach(async () => { await setup(); fetchMock.activate(); fetchMock.disableN
 afterEach(() => { fetchMock.assertNoPendingInterceptors(); fetchMock.deactivate(); });
 
 describe('Web client login and mailbox API', () => {
+ it('matches initialized Web defaults and registration, passkey and OAuth constraints', async () => {
+  await env.db.prepare('INSERT INTO setting DEFAULT VALUES').run();
+  const defaults = await env.db.prepare('SELECT notice_title,notice_type,notice_width,notice_position,login_domain,login_opacity FROM setting').first();
+  expect(defaults).toEqual({
+   notice_title: 'Cloud Mail', notice_type: 'none', notice_width: 340,
+   notice_position: 'top-right', login_domain: 0, login_opacity: 0.88
+  });
+  await env.db.prepare("INSERT INTO verify_record(ip) VALUES ('0123')").run();
+  expect(await env.db.prepare('SELECT ip FROM verify_record').first('ip')).toBe('0123');
+  await env.db.prepare('INSERT INTO oauth DEFAULT VALUES').run();
+  expect(await env.db.prepare('SELECT platform FROM oauth').first('platform')).toBe(0);
+  await env.db.prepare("INSERT INTO reg_key(code) VALUES ('Sample')").run();
+  await expect(env.db.prepare("INSERT INTO reg_key(code) VALUES ('sample')").run()).rejects.toThrow(/UNIQUE/);
+  const addPasskey = env.db.prepare("INSERT INTO user_passkey(user_id,credential_id,public_key) VALUES (?, 'sample', 'fixture')");
+  await addPasskey.bind(1).run();
+  await expect(addPasskey.bind(2).run()).rejects.toThrow(/UNIQUE/);
+  const bindOAuth = env.db.prepare("INSERT INTO user_oauth(user_id,provider,external_id) VALUES (?, 'fixture', ?)");
+  await bindOAuth.bind(1, 'first').run();
+  await expect(bindOAuth.bind(1, 'second').run()).rejects.toThrow(/UNIQUE/);
+  await expect(bindOAuth.bind(2, 'first').run()).rejects.toThrow(/UNIQUE/);
+ });
+
  it('serves websiteConfig without authentication', async () => {
   const config = await request('/setting/websiteConfig');
   expect(config.code).toBe(200);
