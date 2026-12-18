@@ -1,0 +1,81 @@
+# Opt-in batched native sync transport
+
+Status: Worker side implemented on `devin/cloud19-sync-transport`. The KMP client is unchanged and still uses the legacy transport until it opts in.
+
+## Problem
+
+Android requests `GET /api/app/v1/sync?limit=5`. A 10,000-message initial sync takes 2,001 requests. The Worker allows 120 sync requests per user per 60-second window, so rate limiting alone keeps that sync above 16 minutes.
+
+## Opt-in parameters
+
+```text
+GET /api/app/v1/sync?limit=5&batch=90[&cursor=<opaque cursor>]
+```
+
+| Parameter | Meaning |
+|---|---|
+| `limit` | Native page size. Unchanged: default 10, capped at 10. Used for warm-up pages and for every page that contains a large message. |
+| `batch` | Opt-in maximum number of change events in a batched page. Integer >= 1, capped at 90. Missing or empty keeps the legacy transport. Values <= `limit` also keep the legacy transport. Non-integer values return 400. |
+
+Client wiring: send `limit=5&batch=90` on every sync request, including the first request without a cursor. Keep storing the page and cursor atomically, and keep looping while `hasMore=true`. `SyncPage` is unchanged. A page can now contain up to 90 messages. A server without this change ignores `batch` and returns legacy pages.
+
+## Semantics
+
+- **Legacy default.** Requests without `batch` use the original query, page size and cursor payload.
+- **Warm-up.** A reset (no cursor, an invalid or foreign cursor, or a rotated epoch) returns two native `limit` pages before batching, so the UI can show mail early. The signed cursor carries `warmup` only while warm-up pages remain. Incremental cycles batch immediately.
+- **Metadata sizing.** A batched request first reads only `seq`, `message_id` and an integer size estimate for up to `batch + 1` events. The estimate is `octet_length` of subject, text, HTML, recipient lists, sender name and address, plus 512 bytes per attachment row. Message bodies are then read only for the selected IDs.
+- **Small messages only.** A batched page is the longest seq-ordered prefix of events in which every distinct message is <= 16 KiB and the total is <= 256 KiB.
+- **Large bodies.** If that prefix is shorter than `limit`, the Worker serves exactly the legacy page of `limit` events. A page that contains a large body therefore never holds more messages than the legacy transport. Large messages are always sent complete. Metadata-only messages are never sent.
+- **Ordering and resumption.** Every page is a prefix of the event log in `seq` order. The cursor keeps the existing `after` and fixed `until` watermark. Changes after the watermark appear in the next cycle. Replaying a stored cursor returns the same events. Legacy and batched requests can alternate within one cycle without gaps or duplicates.
+- **D1 limits.** 90 IDs keep the existing `IN (...)` message and attachment lookups below D1's 100 bound-parameter limit.
+- **Rate limit.** Each request still counts once against `sync:<userId>`, 120 per 60 seconds. Batching only reduces the number of requests.
+- **Search.** `/messages` search is unchanged.
+
+The budgets count stored UTF-8 bytes. JSON escaping and inline-image HTML normalization can make the response slightly larger.
+
+## Verification
+
+`mail-worker/test/sync-transport.spec.js` uses the isolated D1 fixture and checks:
+
+- legacy page sizes and cursor payloads;
+- warm-up pages followed by batched pages with event order and DTOs identical to legacy;
+- mixed bodies from 400 B to 1.5 MB delivered completely, with batched pages within the size budgets;
+- resumption from stored cursors while messages are added, changed, starred and deleted;
+- switching between legacy and batched requests mid-cycle;
+- deduplicated events, transfer tombstones, reset handling, batch validation and rate-limit accounting.
+
+## Benchmark
+
+Run from `mail-worker/`, one scenario per process:
+
+```sh
+npx vitest run test/sync-transport.bench.spec.js --mode sync-bench -t 'small-10000$'
+```
+
+The benchmark is skipped in the normal `npm test` run. Each scenario syncs the same synthetic isolated mailbox three times in each mode and checks that both modes yield identical DTO digests. Times are local `workerd` and D1 simulation medians on a Linux VM. They exclude network round trips and client parsing, encryption and storage.
+
+The benchmark simulates rate-limit windows by clearing the fixture's rate table every 120 requests. **Projected lower bound** = (ceil(requests / 120) - 1) x 60 s + measured local processing. This is a projection, not a device measurement.
+
+Small mailboxes use about 2 KiB per message. The mixed mailbox has 5% at 300 KB, 5% at 40 KB, about 13% at 12 KB, and the rest at 2 KiB. Message counts include the fixture's two existing messages.
+
+| Scenario | Legacy requests | Batch requests | Legacy ms | Batch ms | First 100 messages, legacy | First 100 messages, batch | Projected lower bound, legacy | Projected lower bound, batch |
+|---|---:|---:|---:|---:|---|---|---:|---:|
+| 102 small | 21 | 4 | 127 | 27 | 20 requests, 120 ms | 3 requests, 22 ms | 0.1 s | 0.03 s |
+| 1,002 small | 201 | 14 | 1,351 | 185 | 20 requests, 117 ms | 3 requests, 36 ms | 61.4 s | 0.2 s |
+| 10,002 small | 2,001 | 114 | 11,923 | 1,206 | 20 requests, 97 ms | 3 requests, 20 ms | 971.9 s (16.2 min) | 1.2 s |
+| 1,002 mixed | 201 | 151 | 1,439 | 1,225 | 20 requests, 141 ms | 16 requests, 110 ms | 61.4 s | 61.2 s |
+
+| Scenario | Legacy max page | Batch max page | Legacy total | Batch total |
+|---|---:|---:|---:|---:|
+| 10,002 small | 12,353 B | 215,418 B | 24,684,947 B | 23,919,044 B |
+| 1,002 mixed | 320,243 B | 320,243 B | 20,547,934 B | 20,527,756 B |
+
+Both modes return 5 messages on the first page.
+
+Before the change, on base `6ed9fea`, the same benchmark sent `batch=90` and got legacy behavior: 21, 201, 2,001 and 201 requests. Legacy medians were 127, 1,339, 13,895 and 1,596 ms. The default path shows no request or byte change, and timing differences are within run-to-run noise.
+
+## Limits
+
+- The 10,000-message batched projection covers only Worker requests. Android must still parse, encrypt and store every message. The earlier desktop scale baseline measured about 4.2 s for 10,000 messages merged in 5-message pages.
+- Mailboxes with many bodies over 16 KiB benefit less, because those pages fall back to `limit`.
+- After a large-database scenario, the Vitest Workers pool can report "Network connection lost" while restoring isolated storage. This also happens on the base commit. Each scenario logs its summary only after its equality checks pass.
