@@ -7,6 +7,8 @@ import io.ktor.client.HttpClient
 
 interface PlatformServices {
     val cacheDispatcher: kotlinx.coroutines.CoroutineDispatcher get() = kotlinx.coroutines.Dispatchers.Default
+    // Platforms with a high fixed cost per hardware key operation can cache grouped previews.
+    val persistMailboxPreviews: Boolean get() = false
     val defaultServerUrl: String get() = ""
     val allowLocalHttp: Boolean get() = false
     val persistentSecureStorage: Boolean

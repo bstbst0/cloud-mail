@@ -47,6 +47,12 @@ stashMessage:
 UPDATE encrypted_entry SET owner = :staging
 WHERE owner = :owner AND kind = 'message' AND id = :id;
 
+previewRevision:
+SELECT payload FROM encrypted_entry WHERE owner = ? AND kind = 'revision' AND id = 'preview-v1';
+-- A preview page is keyed by its largest message ID, padded for numeric ordering.
+previewPage:
+SELECT id, payload FROM encrypted_entry
+WHERE owner = ? AND kind = 'preview-v1' AND id >= ? ORDER BY id LIMIT 1;
 remove:
 DELETE FROM encrypted_entry WHERE owner = ? AND kind = ? AND id = ?;
 clearKind:

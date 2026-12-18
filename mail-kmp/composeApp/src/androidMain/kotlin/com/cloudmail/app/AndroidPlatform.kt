@@ -50,6 +50,7 @@ class AndroidPlatform(private val context: Context = AndroidRuntime.context) : P
         }
     }
     private val codec = AndroidCipher { key }
+    override val persistMailboxPreviews = true
     override fun encrypt(bytes: ByteArray): ByteArray = codec.encrypt(bytes)
     override fun decrypt(bytes: ByteArray): ByteArray = codec.decrypt(bytes)
     override fun secret(key: String): String? = preferences.getString(key, null)?.let { decrypt(Base64.decode(it, Base64.NO_WRAP)).decodeToString() }
