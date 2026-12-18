@@ -27,6 +27,23 @@ A meaningful end-to-end test logs in both users, synchronizes user 1, downloads 
 
 The normal `npm test` suite stays independent and uses its own isolated bindings. This fixture is test-only; it must not be deployed or imported by production code. Its successful HTTP tests do not establish real Resend delivery, public bucket configuration, APNs/FCM, or production deployment readiness.
 
+## Web (Vue) client against the fixture
+
+The same synthetic logins work over the legacy web API the existing Vue client uses: POST `/api/login`, then raw JWT `Authorization` on GET `/api/my/loginUserInfo` and GET `/api/email/list`. `web-login-mailbox.spec.js` regression-covers this flow, and the synthetic schema in `synthetic-schema.mjs` carries every production entity the web routes touch (`setting`, `verify_record`, `user_oauth`, `user_passkey`, `oauth`, `reg_key`), translated verbatim from `src/entity` — extend it there when entities change, never with per-test ad-hoc patches.
+
+To drive the real Vue dev UI from `mail-vue`:
+
+```sh
+VITE_BASE_URL=http://127.0.0.1:8789/api npm run dev
+```
+
+Verified proxy and networking pitfalls:
+
+- The shell `VITE_BASE_URL` overrides the `.env` default (which points at Wrangler dev port 8787); without the override the login form silently targets a port the fixture does not listen on.
+- No dev-server proxy is needed or effective in dev mode: axios uses the absolute base URL cross-origin and the Worker already answers preflight with `204` and `Access-Control-Allow-Origin: *`. A `server.proxy` entry for `/api` never matches these absolute requests.
+- The fixture binds only `127.0.0.1`. `[::1]:8789` refuses connections, so on hosts where `localhost` resolves to IPv6 first, browser or proxy targets named `localhost` can fail intermittently — always use the numeric `127.0.0.1` in both the base URL and any proxy target.
+- OAuth providers are absent (`websiteConfig` returns an empty `oauthProviders` list, verified) and Turnstile/registration-verification keys are unset, so password login is the verified fixture path. Passkey and registration flows are out of scope of this fixture verification.
+
 ## Android mailbox regression
 
 For a standalone scaled fixture, run `CLOUD_MAIL_FIXTURE_MESSAGES=1000 npm --prefix mail-worker run test:fixture` from the repository root. The variable accepts exactly `100`, `1000` or `10000`. Each value is the total in user 1's inbox, including IDs 11 and 12. User 2 retains one separate message. Omit the variable for the original fixture above. The additional rows have fixed IDs, timestamps and plain-text body markers beyond the 512-character cache summary. Every tenth generated message also carries a larger HTML payload. Seeding precedes the real migration so that its initial change log covers the entire inbox.
