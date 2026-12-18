@@ -5,13 +5,19 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+internal interface DesktopSecretStore {
+    val available: Boolean
+    fun read(key: String): String?
+    fun write(key: String, value: String?)
+}
+
 /** Native keychain/Secret Service; Windows data is DPAPI protected for this user. */
-internal class DesktopVault(private val root: File) {
+internal class DesktopVault(private val root: File) : DesktopSecretStore {
     private val os = System.getProperty("os.name").lowercase()
     private val windows = os.contains("windows")
     private val mac = os.contains("mac")
     private val command = if (mac) "/usr/bin/security" else "/usr/bin/secret-tool"
-    val available: Boolean = runCatching {
+    override val available: Boolean = runCatching {
         if (windows) {
             val probe = UUID.randomUUID().toString().encodeToByteArray()
             Crypt32Util.cryptUnprotectData(Crypt32Util.cryptProtectData(probe)).contentEquals(probe)
@@ -24,10 +30,10 @@ internal class DesktopVault(private val root: File) {
         require(Regex("[a-zA-Z0-9_-]+").matches(key))
         return File(root, "$key.dpapi")
     }
-    fun read(key: String): String? = if (windows) file(key).takeIf { it.exists() }?.let {
+    override fun read(key: String): String? = if (windows) file(key).takeIf { it.exists() }?.let {
         Crypt32Util.cryptUnprotectData(it.readBytes()).decodeToString()
     } else readNative(key)
-    fun write(key: String, value: String?) {
+    override fun write(key: String, value: String?) {
         if (windows) {
             if (value == null) { file(key).delete(); return }
             root.mkdirs()
