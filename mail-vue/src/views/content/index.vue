@@ -1,5 +1,5 @@
 <template>
-  <div class="box">
+  <div ref="box" class="box">
     <div class="header-actions">
       <button type="button" class="back-btn" :aria-label="$t('back')" @click="handleBack">
         <Icon icon="material-symbols-light:arrow-back-ios-new" width="20" height="20"/>
@@ -43,7 +43,7 @@
         </div>
       </div>
     </el-scrollbar>
-    <p v-else class="container" role="status">{{ $t('noMessagesFound') }}</p>
+    <p v-else ref="emptyStatus" class="container" role="status" tabindex="-1">{{ $t('noMessagesFound') }}</p>
     <div class="bottom-actions" v-if="email && emailStore.contentData.showReply" v-perm="'email:send'">
       <button type="button" class="pill pill-tonal" @click="uiStore.writerRef.openReply(email)">
         <Icon icon="la:reply" width="18" height="18"/>
@@ -58,7 +58,7 @@
 </template>
 <script setup>
 import MessageBody from './MessageBody.vue'
-import {computed, ref, watch, onUnmounted} from "vue";
+import {computed, nextTick, ref, watch, onUnmounted} from "vue";
 import {useRouter} from 'vue-router'
 import {ElMessage, ElMessageBox} from 'element-plus'
 import {emailDelete, emailRead} from "@/request/email.js";
@@ -80,10 +80,19 @@ const router = useRouter()
 const initialAccountId = accountStore.currentAccountId
 const email = computed(() => accountStore.currentAccountId === initialAccountId ? emailStore.contentData.email : null)
 const bodyVersion = ref(0)
+const box = ref(null)
+const emptyStatus = ref(null)
 const { t } = useI18n()
 
+// The reader and its preview disappear for another account. Keep keyboard focus in
+// the main region, which outlives this route, instead of letting it fall to <body>.
 watch(() => accountStore.currentAccountId, () => {
+  const active = document.activeElement
+  const hadFocus = box.value?.contains(active) || !!active?.closest?.('[data-message-preview]')
   handleBack()
+  if (hadFocus) {
+    nextTick(() => (document.getElementById('main-content') || emptyStatus.value)?.focus({ preventScroll: true }))
+  }
 })
 
 // Revoke consent on a new selection or a refreshed HTML body, even if the ID is reused.

@@ -5,7 +5,7 @@
 
     <div v-if="inlineStatus" class="inline-status">
       <span role="status">{{ $t(inlineStatus) }}</span>
-      <button v-if="inlineStatus === 'loadingInlineImages'" type="button" @click="cancel(inlineKey)">
+      <button v-if="inlineStatus === 'loadingInlineImages'" type="button" @click="cancel(inlineScope)">
         {{ $t('cancel') }}
       </button>
       <button v-else-if="inlineStatus !== 'inlineImageLimit'" type="button" @click="loadInlineImages">
@@ -31,16 +31,16 @@
           </div>
           <div class="attachment-actions">
             <button v-if="isImage(att)" type="button" class="attachment-preview"
-                    :aria-label="$t('preview') + ': ' + att.filename" :disabled="pending.has(att.key)"
+                    :aria-label="$t('preview') + ': ' + att.filename" :disabled="loading.has(fileScope(att))"
                     @click="openAttachment(att, 'preview', $event.currentTarget)">{{ $t('preview') }}</button>
             <button class="attachment-download" type="button" :aria-label="$t('download') + ': ' + att.filename"
-                    :disabled="pending.has(att.key)" @click="openAttachment(att, 'download')">{{ $t('download') }}</button>
+                    :disabled="loading.has(fileScope(att))" @click="openAttachment(att, 'download')">{{ $t('download') }}</button>
             <button v-if="canShare(att)" type="button" :aria-label="$t('share') + ': ' + att.filename"
-                    :disabled="pending.has(att.key) || sharing" @click="openAttachment(att, 'share')">{{ $t('share') }}</button>
+                    :disabled="loading.has(fileScope(att)) || sharing" @click="openAttachment(att, 'share')">{{ $t('share') }}</button>
           </div>
-          <div v-if="pending.has(att.key)" class="attachment-status">
+          <div v-if="loading.has(fileScope(att))" class="attachment-status">
             <span role="status">{{ $t('loadingAttachment') }}</span>
-            <button type="button" :aria-label="$t('cancel') + ': ' + att.filename" @click="cancel(att.key)">
+            <button type="button" :aria-label="$t('cancel') + ': ' + att.filename" @click="cancel(fileScope(att))">
               {{ $t('cancel') }}
             </button>
           </div>
@@ -59,13 +59,13 @@
       <template #viewer-error>
         <p class="preview-error" role="alert">{{ $t('previewError') }}</p>
       </template>
-      <button class="preview-close" type="button" @keydown.space.stop @click="closePreview">{{ $t('closePreview') }}</button>
+      <button ref="previewClose" class="preview-close" type="button" @keydown.space.stop @click="closePreview">{{ $t('closePreview') }}</button>
     </el-image-viewer>
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { Icon } from '@iconify/vue';
 import ShadowHtml from '@/components/shadow-html/index.vue';
@@ -89,41 +89,82 @@ const remoteImages = ref(false);
 const inlineUrls = ref([]);
 const inlineStatus = ref('');
 const inlineDecodeError = ref(false);
-const pending = shallowReactive(new Map());
+// Callers wait in their own scope; one transfer per key serves every scope.
+const loading = shallowReactive(new Set());
+const scopes = new Map();
+const transfers = new Map();
+const inlineScope = 'inline';
+const fileScope = att => 'file:' + att.key;
 const errors = shallowReactive(new Map());
 const files = new Map();
 const preview = shallowRef(null);
+const previewClose = ref(null);
 const previewActions = { zoomOut: '−', zoomIn: '+', toggleSize: '⤢', anticlockwise: '↶', clockwise: '↷' };
 const sharing = ref(false);
 const readyToShare = ref(null);
 let remainingInlineBytes = 5 * 1024 * 1024;
-let inlineKey;
 let disposed = false;
 
 onMounted(loadInlineImages);
 onBeforeUnmount(() => {
   disposed = true;
-  for (const { controller } of pending.values()) controller.abort();
+  for (const { controller } of transfers.values()) controller.abort();
   for (const { url } of files.values()) URL.revokeObjectURL(url);
   files.clear();
 });
 
-function cancel(key) {
-  pending.get(key)?.controller.abort();
+function settle(waiter, error, file) {
+  if (!waiter.transfer.waiters.delete(waiter)) return;
+  scopes.delete(waiter.scope);
+  loading.delete(waiter.scope);
+  if (error) waiter.reject(error);
+  else waiter.resolve(file);
 }
 
-async function attachment(key, byteLimit) {
-  if (files.has(key)) return files.get(key);
-  if (pending.has(key)) return pending.get(key).promise;
-  const controller = new AbortController();
-  const promise = privateAttachmentBlob(key, controller.signal, byteLimit).then(blob => {
+// Cancelling one scope only stops the network transfer once no scope still needs it.
+function cancel(scope) {
+  const waiter = scopes.get(scope);
+  if (!waiter) return;
+  settle(waiter, new DOMException('Cancelled', 'AbortError'));
+  if (!waiter.transfer.waiters.size) waiter.transfer.controller.abort();
+}
+
+function attachment(key, scope, byteLimit = 25 * 1024 * 1024) {
+  if (files.has(key)) return Promise.resolve(files.get(key));
+  return new Promise((resolve, reject) => {
+    cancel(scope);
+    const transfer = transfers.get(key) || { controller: new AbortController(), waiters: new Set() };
+    const waiter = { scope, byteLimit, resolve, reject, transfer };
+    transfer.waiters.add(waiter);
+    scopes.set(scope, waiter);
+    loading.add(scope);
+    if (!transfers.has(key)) {
+      transfers.set(key, transfer);
+      download(key, transfer);
+    }
+  });
+}
+
+async function download(key, transfer) {
+  const { controller, waiters } = transfer;
+  let file, failure;
+  try {
+    // Each scope keeps its own cap; the stream continues while any scope accepts its size.
+    const blob = await privateAttachmentBlob(key, controller.signal, received => {
+      for (const waiter of [...waiters]) {
+        if (received > waiter.byteLimit) settle(waiter, new RangeError('Attachment limit exceeded'));
+      }
+      return Math.max(0, ...[...waiters].map(waiter => waiter.byteLimit));
+    });
     controller.signal.throwIfAborted();
-    const file = { blob, url: URL.createObjectURL(blob) };
+    file = { blob, url: URL.createObjectURL(blob) };
     files.set(key, file);
-    return file;
-  }).finally(() => pending.delete(key));
-  pending.set(key, { controller, promise });
-  return promise;
+  } catch (error) {
+    failure = error;
+  } finally {
+    transfers.delete(key);
+  }
+  for (const waiter of [...waiters]) settle(waiter, failure, file);
 }
 
 async function loadInlineImages() {
@@ -133,9 +174,8 @@ async function loadInlineImages() {
   // Count successful transfers once, including those still visible on retry.
   for (const [index, key] of mail.inlineKeys.entries()) {
     if (inlineUrls.value[index]) continue;
-    inlineKey = key;
     try {
-      const { blob, url } = await attachment(key, remainingInlineBytes);
+      const { blob, url } = await attachment(key, inlineScope, remainingInlineBytes);
       if (disposed) return;
       // A manual request for this same object may have started with a higher cap.
       if (blob.size > remainingInlineBytes) {
@@ -177,17 +217,18 @@ function canShare(att) {
 
 async function openAttachment(att, action, trigger) {
   const { key, filename } = att;
-  if (pending.has(key) || (action === 'share' && sharing.value)) return;
+  const scope = fileScope(att);
+  if (loading.has(scope) || (action === 'share' && sharing.value)) return;
   errors.delete(key);
   if (action === 'share') {
     sharing.value = true;
     readyToShare.value = null;
   }
   try {
-    const { blob, url } = await attachment(key);
+    const { blob, url } = await attachment(key, scope);
     if (disposed) return;
     if (action === 'preview') {
-      preview.value = { url, trigger };
+      preview.value = { url, trigger, label: t('preview') + ': ' + filename };
     } else if (action === 'share') {
       // A slow download can outlive the user gesture required by Web Share.
       if (navigator.userActivation?.isActive === false) {
@@ -211,6 +252,18 @@ async function openAttachment(att, action, trigger) {
     if (action === 'share') sharing.value = false;
   }
 }
+
+// Element Plus traps focus in the viewer but does not expose it as a dialog.
+watch(preview, async value => {
+  if (!value) return;
+  await nextTick();
+  const wrapper = previewClose.value?.closest('.el-image-viewer__wrapper');
+  if (!wrapper) return;
+  wrapper.setAttribute('role', 'dialog');
+  wrapper.setAttribute('aria-modal', 'true');
+  wrapper.setAttribute('aria-label', value.label);
+  wrapper.dataset.messagePreview = '';
+});
 
 function closePreview() {
   const trigger = preview.value?.trigger;
