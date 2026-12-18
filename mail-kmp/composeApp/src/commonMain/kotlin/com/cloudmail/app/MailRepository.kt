@@ -75,10 +75,8 @@ class MailRepository(val store: MailStore, private val sessionIsValid: () -> Boo
         }
     }
     fun action(message: Message, kind: String, value: Boolean, operationId: String) {
-        if (!sessionIsValid() || (store.accounts().isNotEmpty() && store.accounts().none { it.id == message.accountId })) return
-        val current = store.message(message.id) ?: message
-        val action = PendingAction(operationId, current.id, kind, value)
-        store.queue(action, applyAction(current, action))
+        if (!sessionIsValid()) return
+        store.queue(PendingAction(operationId, message.id, kind, value), message)
     }
     @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
     suspend fun detail(id: Long): Message = withContext(store.dispatcher) {
