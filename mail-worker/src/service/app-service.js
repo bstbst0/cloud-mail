@@ -12,6 +12,14 @@ const TTL = 30 * 24 * 60 * 60;
 const now = () => Math.floor(Date.now() / 1000);
 const numberId = v => { const n = Number(v); if (!Number.isSafeInteger(n) || n <= 0) throw new BizError('Invalid resource ID', 400); return n; };
 const limitOf = v => { if(v===undefined||v==='')return 10;const n=Number(v);if(!Number.isSafeInteger(n)||n<1)throw new BizError('Invalid page limit',400);return Math.min(10,n); };
+// Opt-in sync batches: metadata decides how many complete DTOs fit before any body is read.
+// 90 IDs keep the shared IN(...) lookups below D1's 100 bound-parameter limit.
+const SYNC_BATCH_MAX = 90, SYNC_WARMUP_PAGES = 2;
+const SYNC_SMALL_BYTES = 16 * 1024, SYNC_BATCH_BYTES = 256 * 1024, SYNC_ATTACHMENT_BYTES = 512;
+const batchOf = v => { if(v===undefined||v==='')return 0;const n=Number(v);if(!Number.isSafeInteger(n)||n<1)throw new BizError('Invalid batch limit',400);return Math.min(SYNC_BATCH_MAX,n); };
+const syncFields = ['subject','text','content','recipient','cc','bcc','name','send_email'];
+const syncBytes = `CASE WHEN e.email_id IS NULL THEN 0 ELSE ${syncFields.map(f=>`COALESCE(octet_length(e.${f}),0)`).join('+')}
+ +${SYNC_ATTACHMENT_BYTES}*(SELECT COUNT(*) FROM attachments x WHERE x.user_id=e.user_id AND x.email_id=e.email_id) END`;
 const operation = v => { if (typeof v !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(v)) throw new BizError('Invalid operation ID', 400); return v; };
 const listJson = value => { try { return JSON.parse(value || '[]').map(v => typeof v === 'string' ? v : v.address).filter(Boolean); } catch { return []; } };
 const select = `SELECT e.*, EXISTS(SELECT 1 FROM star s WHERE s.email_id=e.email_id AND s.user_id=e.user_id) AS starred,
@@ -98,14 +106,35 @@ const appService = {
   const valid = incoming?.scope==='sync-v1'&&incoming.v===1&&incoming.userId===userId&&incoming.epoch===meta.epoch&&Number.isSafeInteger(incoming.after)&&incoming.after>=0&&incoming.after<=top.seq&&(incoming.until===null||(Number.isSafeInteger(incoming.until)&&incoming.until>=incoming.after&&incoming.until<=top.seq));
   const after = valid ? incoming.after : 0;
   const until = valid && incoming.until!==null ? incoming.until : top.seq;
-  const {results} = await c.env.db.prepare('SELECT seq,message_id FROM app_change_log WHERE user_id=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?').bind(userId,after,until,limitOf(query.limit)+1).all();
-  const hasMore = results.length>limitOf(query.limit), events=results.slice(0,limitOf(query.limit));
+  const limit = limitOf(query.limit), batch = batchOf(query.batch);
+  // A reset replays native-size pages first so the client can show mail early.
+  const warmup = !valid ? SYNC_WARMUP_PAGES : Number.isSafeInteger(incoming.warmup) && incoming.warmup > 0 ? incoming.warmup : 0;
+  let events, hasMore;
+  if (batch <= limit || warmup > 0) {
+   const {results} = await c.env.db.prepare('SELECT seq,message_id FROM app_change_log WHERE user_id=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?').bind(userId,after,until,limit+1).all();
+   hasMore = results.length>limit; events=results.slice(0,limit);
+  } else {
+   const {results} = await c.env.db.prepare(`SELECT l.seq,l.message_id,${syncBytes} AS bytes FROM app_change_log l LEFT JOIN email e ON e.email_id=l.message_id AND e.user_id=l.user_id WHERE l.user_id=? AND l.seq>? AND l.seq<=? ORDER BY l.seq LIMIT ?`).bind(userId,after,until,batch+1).all();
+   // Keep a seq-ordered prefix of small messages within the byte budget.
+   // Otherwise serve exactly the legacy page, so large bodies are never worse than default.
+   const seen = new Set();
+   let take = 0, bytes = 0;
+   for (const event of results.slice(0,batch)) {
+    if (!seen.has(event.message_id)) {
+     if (event.bytes > SYNC_SMALL_BYTES || bytes + event.bytes > SYNC_BATCH_BYTES) break;
+     seen.add(event.message_id); bytes += event.bytes;
+    }
+    take++;
+   }
+   if (take < limit) take = Math.min(limit, results.length);
+   hasMore = results.length>take; events=results.slice(0,take);
+  }
   const ids=[...new Set(events.map(e=>e.message_id).filter(Boolean))];
   const rows=ids.length ? (await c.env.db.prepare(`${select} WHERE e.user_id=? AND e.email_id IN (${ids.map(()=>'?').join(',')})`).bind(userId,...ids).all()).results : [];
   const mapped=await messageDtos(c,rows,userId);
   const messages=ids.map(id=>mapped.find(m=>m.id===id)||tombstone(id));
   const nextAfter = hasMore ? events.at(-1).seq : until;
-  return {messages,accounts:await this.accounts(c,userId),cursor:await cursor(c,{v:1,epoch:meta.epoch,userId,after:nextAfter,until:hasMore?until:null}),hasMore,reset:!valid};
+  return {messages,accounts:await this.accounts(c,userId),cursor:await cursor(c,{v:1,epoch:meta.epoch,userId,after:nextAfter,until:hasMore?until:null,...(batch>limit&&hasMore&&warmup>1?{warmup:warmup-1}:{})}),hasMore,reset:!valid};
  },
  async message(c,userId,id,includeDeleted=false) {
   const row = await c.env.db.prepare(`${select} WHERE e.email_id=? AND e.user_id=?`).bind(numberId(id),userId).first();
