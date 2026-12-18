@@ -1,6 +1,5 @@
 package com.cloudmail.app
 
-import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import com.cloudmail.db.MailDatabase
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.*
@@ -17,7 +16,7 @@ internal class TestPlatform(private val client: HttpClient, private val attachme
     override val persistentSecureStorage = false
     private val secrets = mutableMapOf<String,String>()
     override fun httpClient() = client
-    override fun databaseDriver() = JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).also { MailDatabase.Schema.create(it) }
+    override fun databaseDriver() = memoryMailDriver()
     override fun secret(key: String) = secrets[key]
     override fun putSecret(key: String, value: String?) { if(value==null) secrets.remove(key) else secrets[key]=value }
     override fun encrypt(bytes: ByteArray) = bytes.map { (it.toInt() xor 0x5a).toByte() }.toByteArray()

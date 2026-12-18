@@ -64,7 +64,7 @@ class DesktopPlatform internal constructor(
     }
     override fun decrypt(bytes: ByteArray): ByteArray { require(bytes.size >= 28) { "Invalid encrypted cache." }; val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, bytes.copyOfRange(0,12))); return cipher.doFinal(bytes.copyOfRange(12,bytes.size)) }
     override fun httpClient() = HttpClient(CIO) { followRedirects = false; install(HttpTimeout) { requestTimeoutMillis = 30_000; connectTimeoutMillis = 15_000; socketTimeoutMillis = 30_000 } }
-    override fun databaseDriver() = if (!persistentSecureStorage) JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).also { MailDatabase.Schema.create(it) } else {
+    override fun databaseDriver() = if (!persistentSecureStorage) memoryMailDriver() else {
         root.mkdirs()
         runCatching { java.nio.file.Files.setPosixFilePermissions(root.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")) }
         val file = File(root, "mail.db"); val fresh = !file.exists(); val driver = JdbcSqliteDriver("jdbc:sqlite:${file.absolutePath}"); if (fresh) MailDatabase.Schema.create(driver)
