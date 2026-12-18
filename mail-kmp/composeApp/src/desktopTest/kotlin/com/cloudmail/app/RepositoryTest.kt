@@ -402,8 +402,12 @@ class RepositoryTest {
                 store.merge(page(listOf(deleted), "after"))
                 repository.action(original, "delete", false, "undo")
                 val reopened = MailStore(platform).apply { owner = "fixture#1" }
-                assertEquals(listOf("undo"), reopened.pending().map { it.operationId })
-                assertEquals(Message(1, 1, deleted = true), reopened.mailbox()[1])
+                for (tombstone in listOf(deleted, original.copy(deleted = true))) {
+                    reopened.merge(page(listOf(tombstone), "deleted-${tombstone.accountId}"))
+                    assertEquals(listOf("undo"), reopened.pending().map { it.operationId })
+                    assertEquals(Message(1, 1, deleted = true), reopened.mailbox()[1])
+                    assertEquals(Message(1, 1, deleted = true), reopened.message(1))
+                }
                 reopened.acknowledge(reopened.pending().single(), original)
                 assertEquals(original, store.mailbox()[1])
 

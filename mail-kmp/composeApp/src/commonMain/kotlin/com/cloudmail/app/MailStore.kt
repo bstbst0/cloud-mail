@@ -218,10 +218,8 @@ class MailStore(private val platform: PlatformServices) {
         if (message.deleted) {
             // A successful DELETE returns an anonymous tombstone. Keep only a still-authorized
             // association so Undo can be queued without trusting a stale message from the UI.
-            val accountId = if (message.accountId != 0L) message.accountId else {
-                message(message.id)?.accountId?.takeIf { id -> accounts().any { it.id == id } } ?: 0L
-            }
-            writeMessage(Message(message.id, accountId, deleted = true))
+            val previous = if (message.accountId == 0L) message(message.id) else null
+            writeMessage(message.tombstone(previous, accounts().map { it.id }.toSet()))
             return@transaction
         }
         var merged = message
@@ -268,15 +266,15 @@ class MailStore(private val platform: PlatformServices) {
             // Tombstones never receive optimistic overlays or retain mail content.
             // An ordinary deletion keeps only its still-authorized local account
             // association, so a later page does not discard a legitimate undo.
-            if (message.accountId !in allowedAccounts) {
-                val knownAccount = if (message.accountId == 0L) cachedMessages[message.id]?.accountId?.takeIf { it in allowedAccounts } else null
-                val tombstone = Message(message.id, knownAccount ?: 0, deleted = true)
+            if (message.deleted || message.accountId !in allowedAccounts) {
+                val tombstone = message.tombstone(cachedMessages[message.id], allowedAccounts)
                 put("message", message.id.toString(), tombstone)
                 changes?.add(tombstone)
             } else {
                 val cached = cachedMessages[message.id]?.takeIf { it.accountId in allowedAccounts }
-                var merged = if (message.deleted) message.tombstone()
-                    else if (cached != null && cached.cachedHtmlSource == message.html && cached.cachedHtmlSource.isNotEmpty()) message.copy(html = cached.html, cachedHtmlSource = cached.cachedHtmlSource) else message
+                var merged = if (cached != null && cached.cachedHtmlSource == message.html && cached.cachedHtmlSource.isNotEmpty()) {
+                    message.copy(html = cached.html, cachedHtmlSource = cached.cachedHtmlSource)
+                } else message
                 queued[message.id].orEmpty().forEach { merged = applyAction(merged, it) }
                 put("message", merged.id.toString(), merged)
                 changes?.add(merged.summary())
@@ -309,7 +307,10 @@ class MailStore(private val platform: PlatformServices) {
         if (owner == this.owner) index.value = null
     }
 }
-private fun Message.tombstone() = Message(id = id, accountId = accountId, deleted = true)
+private fun Message.tombstone(previous: Message?, allowed: Set<Long>): Message {
+    val association = if (accountId == 0L) previous?.accountId else accountId
+    return Message(id, association?.takeIf { it in allowed } ?: 0L, deleted = true)
+}
 internal fun Message.summary() = copy(text = text.take(512), html = "", inlineAttachments = emptyList(), cachedHtmlSource = "")
 
 fun applyAction(message: Message, action: PendingAction): Message = when(action.kind) {
