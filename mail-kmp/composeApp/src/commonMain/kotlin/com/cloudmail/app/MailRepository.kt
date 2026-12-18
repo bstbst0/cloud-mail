@@ -48,7 +48,6 @@ class MailRepository(val store: MailStore, private val sessionIsValid: () -> Boo
                     authoritative?.let { store.saveMessage(it) }
                 }
             }
-            val inserted = mutableSetOf<Long>()
             var synced = 0
             var page: SyncPage
             var cursor = store.cursor()
@@ -64,19 +63,15 @@ class MailRepository(val store: MailStore, private val sessionIsValid: () -> Boo
                 if (page.hasMore && page.cursor == cursor) throw MailException(502, "The server did not advance synchronization. Try refreshing again.")
                 val startReplay = cursor == null || page.reset
                 replaying = replaying || startReplay
-                val newIds = store.merge(page, startReplay)
-                if (!replaying) inserted.addAll(newIds)
+                store.merge(page, startReplay, trackArrivals = !replaying)
                 cursor = page.cursor
                 synced += page.messages.size
                 onPage(synced)
             } while (page.hasMore)
             checkSession(generation)
-            if (replaying || inserted.isEmpty()) return@withLock emptyList()
+            if (replaying) return@withLock emptyList()
             // A later page can replace an arrival with a read, tombstone or revoked address.
-            val allowed = page.accounts.map { it.id }.toSet()
-            inserted.mapNotNull { id ->
-                store.message(id)?.takeIf { it.accountId in allowed && it.folder == "inbox" && !it.deleted }?.summary()
-            }
+            store.takeArrivals(page.accounts.map { it.id }.toSet())
         }
     }
     fun action(message: Message, kind: String, value: Boolean, operationId: String) {

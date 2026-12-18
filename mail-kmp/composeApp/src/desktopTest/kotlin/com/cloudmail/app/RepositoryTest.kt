@@ -67,6 +67,68 @@ class RepositoryTest {
         }
     }
 
+    @Test fun legacyCursorsWithoutAReplayMarkerGetOneSilentContinuation() = runTest {
+        val pages = ArrayDeque(listOf(
+            page(listOf(Message(2, 1)), "continued", more = true),
+            page(listOf(Message(3, 1)), "complete"),
+            page(listOf(Message(4, 1)), "new")
+        ))
+        HttpClient(testEngine {
+            respond("""{"code":200,"data":${MailJson.encodeToString(pages.removeFirst())}}""")
+        }).use { client ->
+            val base = TestPlatform(client)
+            base.databaseDriver().use { driver ->
+                val platform = object : PlatformServices by base { override fun databaseDriver() = driver }
+                val store = MailStore(platform).apply { owner = "legacy" }
+                store.merge(page(listOf(Message(1, 1)), "saved"))
+                MailDatabase(driver).cacheQueries.clearKind("legacy", "replay")
+                assertTrue(store.replaying())
+                val repo = MailRepository(store) { ApiClient(client, "https://cloud.test") { "fixture" } }
+                assertTrue(repo.sync().isEmpty())
+                assertFalse(store.replaying())
+                assertEquals(listOf(4L), repo.sync().map { it.id })
+            }
+        }
+    }
+
+    @Test fun interruptedPollRemembersArrivalsAcrossRestartAndDropsThemOnResetOrRevocation() = runTest {
+        for (reset in listOf(false, true)) {
+            val other = Account(2, "other@example.invalid")
+            val accounts = listOf(account, other)
+            var blocked = true
+            HttpClient(testEngine { request ->
+                val next = when (request.url.parameters["cursor"]) {
+                    "stable" -> SyncPage(listOf(Message(5, 1), Message(7, 2), Message(8, 1)), accounts, "middle", true)
+                    "middle" -> {
+                        if (blocked) throw java.io.IOException("Interrupted sync")
+                        page(listOf(Message(6, 1), Message(8, 0, deleted = true)), "end", reset = reset)
+                    }
+                    "end" -> page(emptyList(), "empty")
+                    else -> error("Unexpected cursor")
+                }
+                respond("""{"code":200,"data":${MailJson.encodeToString(next)}}""")
+            }).use { client ->
+                val base = TestPlatform(client)
+                base.databaseDriver().use { driver ->
+                    val platform = object : PlatformServices by base { override fun databaseDriver() = driver }
+                    fun open() = MailStore(platform).apply { owner = "device" }
+                    fun repository() = MailRepository(open()) { ApiClient(client, "https://cloud.test") { "fixture" } }
+                    open().merge(SyncPage(emptyList(), accounts, "stable", false))
+                    assertFailsWith<MailException> { repository().sync() }
+                    assertEquals("middle", open().cursor())
+                    val pending = MailDatabase(driver).cacheQueries.entries("device", "arrival").executeAsList().single()
+                    assertNotEquals("[5,7,8]", pending.payload.decodeToString())
+                    assertEquals("[5,7,8]", platform.decrypt(pending.payload).decodeToString())
+                    blocked = false
+                    val expected = if (reset) emptyList() else listOf(5L, 6L)
+                    assertEquals(expected, repository().sync().map { it.id })
+                    assertTrue(repository().sync().isEmpty())
+                    assertTrue(MailDatabase(driver).cacheQueries.entries("device", "arrival").executeAsList().isEmpty())
+                }
+            }
+        }
+    }
+
     @Test fun arrivalsUseFinalAuthorizedStateOnlyOnceAcrossPages() = runTest {
         val other = Account(2, "other@example.test")
         val initial = listOf(account, other)

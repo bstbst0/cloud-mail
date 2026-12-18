@@ -50,7 +50,9 @@ class MailStore(private val platform: PlatformServices) {
     }
     fun settings() = all<Settings>("settings").firstOrNull() ?: Settings()
     fun cursor() = all<String>("cursor").firstOrNull()
-    fun replaying() = all<Boolean>("replay").firstOrNull() == true
+    // Older clients persisted partial initial cursors without a replay marker.
+    // Keep that first continuation silent, then record completion explicitly.
+    fun replaying() = all<Boolean>("replay").firstOrNull() ?: (cursor() != null)
     fun saveSettings(settings: Settings) = put("settings", "settings", settings)
     fun saveDraft(draft: Draft) = put("draft", draft.id, draft)
     fun deleteDraft(id: String) = db.cacheQueries.remove(owner, "draft", id)
@@ -68,7 +70,7 @@ class MailStore(private val platform: PlatformServices) {
         db.cacheQueries.markMailboxChanged(owner)
     }
     /** The page, cursor and notification suppression state commit together. */
-    fun merge(page: SyncPage, startReplay: Boolean = page.reset): List<Long> = db.transactionWithResult {
+    fun merge(page: SyncPage, startReplay: Boolean = page.reset, trackArrivals: Boolean = false) = db.transaction {
         // Keep the old ownership map until revoked intentions have been removed.
         // A reset otherwise erases the only account association of queued actions.
         // Normal pages need only their own prior bodies. Scan the mailbox only
@@ -111,9 +113,22 @@ class MailStore(private val platform: PlatformServices) {
         }
         if (page.reset || revokedIds.isNotEmpty() || page.messages.isNotEmpty()) db.cacheQueries.markMailboxChanged(owner)
         put("cursor", "cursor", page.cursor)
-        if (!page.hasMore) db.cacheQueries.remove(owner, "replay", "replay")
-        else if (startReplay) put("replay", "replay", true)
-        inserted
+        if (startReplay) db.cacheQueries.clearKind(owner, "arrival")
+        if (!page.hasMore || startReplay) put("replay", "replay", page.hasMore)
+        if (trackArrivals && !startReplay && inserted.isNotEmpty()) {
+            // One encrypted batch per page avoids rewriting older IDs on every continuation.
+            put("arrival", platform.randomId(), inserted)
+        }
+    }
+
+    internal fun takeArrivals(allowed: Set<Long>): List<Message> = db.transactionWithResult {
+        val pending = all<List<Long>>("arrival")
+        if (pending.isEmpty()) return@transactionWithResult emptyList()
+        val arrivals = pending.flatten().distinct().sorted().mapNotNull { id ->
+            message(id)?.takeIf { it.accountId in allowed && it.folder == "inbox" && !it.deleted }?.summary()
+        }
+        db.cacheQueries.clearKind(owner, "arrival")
+        arrivals
     }
     fun clear() = clearOwner(owner)
     fun clearOwner(owner: String) {
