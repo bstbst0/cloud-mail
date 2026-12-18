@@ -6,7 +6,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -87,6 +89,7 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
     val snackbars = remember { SnackbarHostState() }
     LaunchedEffect(state.sendStatus) { if (state.sendStatus == "sent") snackbars.showSnackbar("Message sent") }
     val workspaceFocus = remember { FocusRequester() }
+    val mailboxList = key(state.folder, state.selectedAccountId, state.search) { rememberLazyListState() }
     var showSearch by remember { mutableStateOf(false) }
     LaunchedEffect(showSearch) { if (!showSearch) workspaceFocus.requestFocus() }
     var settings by remember { mutableStateOf(false) }
@@ -187,8 +190,12 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                         if (state.offline) StatusBanner("Offline · Your saved mail is available. Changes will sync when connected.", false, vm::refresh)
                         state.error?.let { StatusBanner(it, true, { if (showSearch) search() else vm.refresh() }, vm::clearError) }
                         if (state.loading || state.searching) {
-                            LinearProgressIndicator(Modifier.fillMaxWidth())
-                            if (state.loading) Text("Syncing mail · ${state.syncProcessed} updates saved", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelSmall)
+                            if (state.searching || state.messages.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            if (state.loading) Text(
+                                "Syncing mail · ${state.syncProcessed} updates saved",
+                                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary
+                            )
                         }
                         if (showSearch && (split || state.selected == null)) {
                             MailSearchBar(state, searchInput, ::closeSearch, ::search)
@@ -199,13 +206,13 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                             split -> Row(Modifier.weight(1f)) {
                                 Column(Modifier.width(if (expanded) MailSpace.list else 320.dp).fillMaxHeight()) {
                                     if (expanded) ListHeader(state, vm, onSearch = if (!showSearch) ::openSearch else null)
-                                    MessageList(state, vm, ::confirmDelete)
+                                    MessageList(state, vm, mailboxList, ::confirmDelete)
                                 }
                                 VerticalDivider()
                                 Box(Modifier.weight(1f).fillMaxHeight()) { state.selected?.let { MessageDetail(it, state, vm, ::confirmDelete) } ?: EmptyPane("A little space to focus", "Choose a message to read it here.", Icons.Default.MarkEmailRead) }
                             }
                             state.selected != null -> MessageDetail(state.selected, state, vm, ::confirmDelete)
-                            else -> MessageList(state, vm, ::confirmDelete)
+                            else -> MessageList(state, vm, mailboxList, ::confirmDelete)
                         }
                     }
                 }
@@ -294,8 +301,23 @@ private fun ListHeader(state: AppState, vm: MailViewModel, onSearch: (() -> Unit
 }
 
 @Composable
-private fun MessageList(state: AppState, vm: MailViewModel, onDelete: (Message) -> Unit) {
+private fun MessageList(state: AppState, vm: MailViewModel, list: LazyListState, onDelete: (Message) -> Unit) {
     val haptics = LocalHapticFeedback.current
+    // A batch can move the current key beyond LazyColumn's nearby-key lookup range.
+    SideEffect {
+        val layout = list.layoutInfo
+        if (layout.totalItemsCount in 1 until state.messages.size && state.search == null) {
+            val first = list.firstVisibleItemIndex
+            val offset = list.firstVisibleItemScrollOffset
+            if (first == 0 && offset == 0) {
+                list.requestScrollToItem(0)
+            } else {
+                val anchor = layout.visibleItemsInfo.firstOrNull { it.index == first }?.key
+                val next = state.messages.indexOfFirst { it.id == anchor }
+                if (next >= 0 && next != first) list.requestScrollToItem(next, offset)
+            }
+        }
+    }
     if (state.messages.isEmpty() && state.nextSearchPage == null) {
         Box(Modifier.fillMaxSize()) {
             when {
@@ -305,7 +327,7 @@ private fun MessageList(state: AppState, vm: MailViewModel, onDelete: (Message) 
                 else -> EmptyPane("You're all caught up", "No messages in this view.", Icons.Default.Inbox, vm::refresh)
             }
         }
-    } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+    } else LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 96.dp)) {
         items(state.messages, key = { it.id }) { message ->
             var contextMenu by remember(message.id) { mutableStateOf(false) }
             val dismiss = rememberSwipeToDismissBoxState(confirmValueChange = { value ->

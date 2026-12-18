@@ -223,13 +223,23 @@ class Scenario:
         candidates = [n for n in visible if n > 5 and n % 10]
         require(candidates, "Missing plain-text row")
         selected = max(candidates, key=lambda n: bounds(visible[n])[3] - bounds(visible[n])[1])
-        self.mark("open_requested")
+        self.mark("open_requested", synthetic_message=selected)
         self.tap(visible[selected])
-        self.wait_for("message body", lambda tree:
-                      tree.find(".//node[@text='Received message']") is not None and
-                      any(node.get("text", "").endswith(f"End of message {selected:05d}")
-                          for node in tree.iter("node")))
-        self.sample("full_body")
+
+        def opened(tree):
+            if tree.find(".//node[@text='Received message']") is None:
+                return False
+            for node in tree.iter("node"):
+                subject = re.fullmatch(r"Mailbox (\d{5})", node.get("text", ""))
+                if subject and int(subject.group(1)) != selected:
+                    self.mark("wrong_message", synthetic_message=int(subject.group(1)))
+                    raise Failure("Opened another message during mailbox updates")
+            return (tree.find(f".//node[@text='Mailbox {selected:05d}']") is not None and
+                    any(node.get("text", "").endswith(f"End of message {selected:05d}")
+                        for node in tree.iter("node")))
+
+        self.wait_for("message body", opened)
+        self.sample("full_body", synthetic_message=selected)
         self.shell("input", "keyevent", "KEYCODE_BACK")
 
     def scroll(self, root):
