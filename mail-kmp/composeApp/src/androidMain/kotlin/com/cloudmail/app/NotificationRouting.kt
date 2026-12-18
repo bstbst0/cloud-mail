@@ -17,26 +17,6 @@ internal object NotificationOpenInbox {
     fun take(): NotificationTarget? = pending.getAndSet(null)
 }
 
-internal object NotificationRouting {
-    const val EXTRA_MESSAGE_ID = "com.cloudmail.app.notification.messageId"
-    const val EXTRA_OWNER = "com.cloudmail.app.notification.owner"
-
-    /** Owner key of the current signed-in session, or null when signed out or expired. */
-    fun currentOwner(secret: (String) -> String?, nowSeconds: Long = System.currentTimeMillis() / 1000): String? {
-        val encoded = secret("session") ?: return null
-        val session = runCatching { MailJson.decodeFromString<Session>(encoded) }.getOrNull() ?: return null
-        if (session.expiresAt <= nowSeconds) return null
-        val server = secret("server") ?: return null
-        return "$server#${session.userId}"
-    }
-
-    /** A tap only opens the message when it was raised for the still signed-in owner. */
-    fun resolve(messageId: Long, notifiedOwner: String?, currentOwner: String?): NotificationTarget? =
-        if (messageId > 0 && notifiedOwner != null && notifiedOwner == currentOwner) {
-            NotificationTarget(messageId, notifiedOwner)
-        } else null
-}
-
 /**
  * App-private immutable destination for notification taps. Non-exported, so only
  * the app's own PendingIntent can start it; it validates the recorded owner
