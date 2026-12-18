@@ -489,6 +489,9 @@ class ViewModelTest {
                 runCurrent()
                 assertEquals(statuses.map { "operation-$it" }.sorted(), checks.sorted())
                 assertNull(store.draft("sent"))
+                assertEquals(1, vm.state.value.confirmedSends)
+                vm.dismissDeliveryConfirmation()
+                assertEquals(0, vm.state.value.confirmedSends)
                 assertEquals(original.copy(sendStatus = "missing"), store.draft("missing"))
                 assertEquals("pending", store.draft("pending")?.sendStatus)
                 assertEquals("operation-unrelated", store.draft("unrelated")?.operationId)
@@ -501,6 +504,57 @@ class ViewModelTest {
                 assertEquals(statuses.size, checks.size)
             } finally {
                 vm.dispose()
+            }
+        }
+    }
+
+    @Test fun refreshResumesInterruptedDeliveryChecksWithoutRecheckingEarlierDraftsOrSending() = runTest {
+        for (failure in listOf(0, 429, 503)) {
+            val account = Account(1, "reader@example.invalid")
+            val page = SyncPage(emptyList(), listOf(account), "cursor", false)
+            val checks = mutableListOf<String>()
+            var interrupted = true
+            val client = HttpClient(testEngine { request ->
+                assertEquals(HttpMethod.Get, request.method)
+                val path = request.url.encodedPath.substringAfterLast('/')
+                val data = if (path == "sync") MailJson.encodeToString(page) else {
+                    checks += path
+                    if (path == "operation-2" && interrupted) {
+                        if (failure == 0) throw java.io.IOException("Offline")
+                        return@testEngine respond("", HttpStatusCode.fromValue(failure))
+                    }
+                    MailJson.encodeToString(SendResult(path, if (path == "operation-1") "pending" else "sent"))
+                }
+                respond("""{"code":200,"data":$data}""")
+            })
+            val base = TestPlatform(client)
+            base.databaseDriver().use { driver ->
+                val platform = object : PlatformServices by base { override fun databaseDriver() = driver }
+                platform.putSecret("server", "https://cloud.test")
+                platform.putSecret("session", MailJson.encodeToString(Session("fixture", 1, account.email, Long.MAX_VALUE)))
+                val store = MailStore(platform).apply { owner = "https://cloud.test#1" }
+                store.merge(page)
+                for (id in 1..3) store.saveDraft(Draft("draft-$id", 1, operationId = "operation-$id", sendStatus = "pending"))
+                val vm = newViewModel(platform)
+                try {
+                    runCurrent()
+                    vm.refresh()
+                    advanceTimeBy(2_000)
+                    runCurrent()
+                    val firstPass = listOf("operation-1", "operation-2", "operation-2", "operation-2")
+                    assertEquals(firstPass, checks)
+                    assertEquals(3, store.drafts().size)
+                    interrupted = false
+                    vm.refresh()
+                    runCurrent()
+                    vm.refresh()
+                    runCurrent()
+                    assertEquals(firstPass + listOf("operation-2", "operation-3"), checks)
+                    assertEquals("operation-1", store.drafts().single().operationId)
+                    assertEquals(2, vm.state.value.confirmedSends)
+                } finally {
+                    vm.dispose()
+                }
             }
         }
     }

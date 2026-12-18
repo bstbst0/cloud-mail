@@ -209,6 +209,32 @@ class UiSmokeTest {
         onNodeWithText("Prefer HTML mail").assertIsDisplayed()
     }
 
+    @Test fun restoredDeliveryShowsConfirmationWithoutSendingAgain() = runDesktopComposeUiTest(width = 420, height = 780) {
+        val base = UiPlatform()
+        val driver = base.databaseDriver()
+        val platform = object : PlatformServices by base { override fun databaseDriver() = driver }
+        val server = "https://fixture.example"
+        val account = Account(1, "reader@example.com", "Reader")
+        platform.putSecret("server", server)
+        platform.putSecret("session", MailJson.encodeToString(Session("fixture-session", 1, account.email, Long.MAX_VALUE)))
+        val store = MailStore(platform).apply { owner = "$server#1" }
+        store.merge(SyncPage(emptyList(), listOf(account), "cursor", false))
+        store.saveDraft(Draft("previous", 1, operationId = "previous-send", sendStatus = "pending"))
+        val vm = MailViewModel(platform)
+        setContent {
+            DisposableEffect(vm) { onDispose { vm.dispose(); driver.close() } }
+            App(vm)
+        }
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.confirmedSends == 1 && vm.state.value.drafts.isEmpty() }
+        onNodeWithText("Confirmed that your earlier message was sent").assertIsDisplayed()
+        onNodeWithText("Welcome to your cloud").assertIsDisplayed()
+        screenshot("delivery-confirmed-compact")
+        assertEquals(0, base.sendAttempts)
+        mainClock.advanceTimeBy(11_000)
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.confirmedSends == 0 }
+        onNodeWithText("Confirmed that your earlier message was sent").assertDoesNotExist()
+    }
+
     @Test fun checkDeliveryCanSafelyReturnAnUnrecordedSendToEditing() = runDesktopComposeUiTest(width = 420, height = 780) {
         val vm = MailViewModel(UiPlatform())
         setContent { Box(Modifier.requiredSize(420.dp, 780.dp)) { TestApp(vm) } }
@@ -468,6 +494,7 @@ private class UiPlatform(private val loginFailure: Boolean = false) : PlatformSe
                 val body = MailJson.decodeFromString<Map<String, String>>((request.body as io.ktor.http.content.TextContent).text)
                 MailJson.encodeToString(SendResult(body.getValue("operationId"), "failed"))
             }
+            request.url.encodedPath.endsWith("/send/previous-send") -> MailJson.encodeToString(SendResult("previous-send", "sent"))
             request.url.encodedPath.contains("/send/") -> {
                 if (!uncertain) return@MockEngine respond("", HttpStatusCode.NotFound)
                 MailJson.encodeToString(SendResult(request.url.encodedPath.substringAfterLast('/'), "uncertain"))
