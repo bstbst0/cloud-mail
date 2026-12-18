@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { schema } from './synthetic-schema.mjs';
+import { mailboxSize, seedMailbox } from './http-fixture-seed.mjs';
 
+const total = mailboxSize(process.env.CLOUD_MAIL_FIXTURE_MESSAGES);
 process.env.WRANGLER_LOG_PATH ??= resolve(tmpdir(),'cloud-mail-http-fixture.log');
 process.env.XDG_CONFIG_HOME ??= resolve(tmpdir(),'cloud-mail-http-fixture-config');
 const { readD1Migrations } = await import('@cloudflare/vitest-pool-workers/config');
@@ -53,13 +55,19 @@ try {
  }
  await db.prepare("INSERT INTO attachments(att_id,user_id,email_id,account_id,key,filename,mime_type,size) VALUES(1,1,11,1,'attachments/fixture.txt','fixture.txt','text/plain',18)").run();
  await r2.put('attachments/fixture.txt','Synthetic document');
+ if (total !== undefined) await seedMailbox(db, total);
  // Official parser preserves CREATE TRIGGER bodies; never split SQL on semicolons.
  for (const migration of await readD1Migrations(resolve(root,'migrations'))) {
   await db.batch(migration.queries.map(sql=>db.prepare(sql)));
  }
+ if (total !== undefined) {
+  const { emails, events } = await db.prepare(`SELECT
+   (SELECT COUNT(*) FROM email WHERE user_id = 1) AS emails,
+   (SELECT COUNT(DISTINCT message_id) FROM app_change_log WHERE user_id = 1) AS events`).first();
+  if (emails !== total || events !== total) throw new Error('Incomplete synthetic mailbox');
+ }
  const url = await fixture.ready;
  console.log(`Cloud Mail synthetic Worker ready at ${url.origin}`);
- console.log('Synthetic users: user1@example.com / user2@example.com; password: fixture-password');
  console.log('In-memory only. External network disabled. Stop and restart to reset.');
  const stop = async () => {await fixture.dispose();process.exit(0);};
  process.once('SIGINT',stop);process.once('SIGTERM',stop);
