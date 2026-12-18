@@ -19,6 +19,68 @@ class ViewModelTest {
     }).also { viewModels += it }
     @BeforeTest fun prepareMain() { Dispatchers.setMain(UnconfinedTestDispatcher()) }
     @AfterTest fun restoreMain() { viewModels.forEach { it.dispose() }; viewModels.clear(); Dispatchers.resetMain() }
+    @Test fun notificationSwitchesToTheReceivingInboxAndOnlyReadsAnAuthorizedTarget() = runTest {
+        val accounts = listOf(Account(1, "home@example.invalid"), Account(2, "work@example.invalid"))
+        val server = "https://cloud.test"
+        var message = Message(42, 2, subject = "Arrival", text = "Full body".repeat(100))
+        val session = Session("fixture", 7, accounts.first().email, 4_000_000_000)
+        var reads = 0
+        val client = HttpClient(testEngine { request ->
+            val data = when (request.url.encodedPath.substringAfterLast('/')) {
+                "login" -> MailJson.encodeToString(session)
+                "sync" -> MailJson.encodeToString(SyncPage(listOf(message), accounts, "cursor", false))
+                "actions" -> {
+                    reads++
+                    message = message.copy(read = true)
+                    MailJson.encodeToString(ActionResult("read", message))
+                }
+                "42" -> MailJson.encodeToString(message)
+                "logout" -> "null"
+                else -> error("Unexpected route")
+            }
+            respond("""{"code":200,"data":$data}""")
+        })
+        val vm = newViewModel(TestPlatform(client))
+        vm.login(server, session.email, "fixture")
+        runCurrent()
+        vm.setFolder("sent")
+        vm.setAccount(1)
+        val target = NotificationTarget(42, "$server#7")
+        vm.openNotification(target.copy(owner = "$server#8"))
+        runCurrent()
+        assertEquals("sent", vm.state.value.folder)
+        assertEquals(0, reads)
+        vm.openNotification(target)
+        runCurrent()
+        assertEquals("inbox", vm.state.value.folder)
+        assertEquals(2L, vm.state.value.selectedAccountId)
+        assertEquals(message, vm.state.value.selected)
+        assertTrue(message.read)
+        assertEquals(1, reads)
+        vm.setFolder("star")
+        vm.search("after:invalid")
+        vm.openNotification(target)
+        runCurrent()
+        assertNull(vm.state.value.search)
+        assertEquals(message, vm.state.value.selected)
+        vm.select(null)
+        vm.compose()
+        vm.openNotification(target)
+        runCurrent()
+        assertNotNull(vm.state.value.composer)
+        assertNull(vm.state.value.selected)
+        vm.closeComposer()
+        runCurrent()
+        assertEquals(message, vm.state.value.selected)
+        message = Message(42, 0, deleted = true)
+        vm.refresh()
+        runCurrent()
+        vm.openNotification(target)
+        runCurrent()
+        assertNull(vm.state.value.selected)
+        assertEquals(1, reads)
+        vm.logout()
+    }
     @Test fun fullFirstBatchCanBeReadWhileTheNextPageIsStillLoading() = runTest {
         val finish = CompletableDeferred<Unit>()
         val account = Account(1, "reader@example.invalid")

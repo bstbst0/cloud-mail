@@ -26,6 +26,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     private var refreshJob: Job? = null
     private var refreshRequested = false
     private var cacheJob: Job? = null
+    private var notificationJob: Job? = null
     private val publicationLock = Mutex()
     private var forwardJob: Job? = null
     private lateinit var draftSync: DraftSync
@@ -261,14 +262,48 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
             }
         }
     }
-    private fun changeMailbox(folder: String, accountId: Long?) {
+    private fun resetMailbox(folder: String, accountId: Long?) {
         searchGeneration++
         searchJob?.cancel()
         _state.update {
             it.copy(folder = folder, selectedAccountId = accountId, selected = null, query = "",
                 search = null, searching = false, nextSearchPage = null, searchProblem = null, messages = emptyList())
         }
+    }
+
+    private fun changeMailbox(folder: String, accountId: Long?) {
+        notificationJob?.cancel()
+        resetMailbox(folder, accountId)
         publishCache()
+    }
+
+    internal fun openNotification(target: NotificationTarget) {
+        if (!target.matches(state.value)) return
+        notificationJob?.cancel()
+        notificationJob = sessionScope.launch {
+            try {
+                // Notification delivery follows a committed sync. Read that mailbox even if
+                // the last foreground view was Sent, a search, or a different address.
+                val current = state.first { it.composer == null }
+                if (!target.matches(current)) return@launch
+                val address = current.selectedAccountId?.let {
+                    withContext(store.dispatcher) { store.message(target.id)?.accountId }
+                }
+                if (!target.matches(state.value)) return@launch
+                resetMailbox("inbox", address)
+                publishCacheNow()
+                val inbox = state.value
+                if (!target.matches(inbox) || inbox.composer != null) return@launch
+                val message = inbox.messages.firstOrNull { it.id == target.id }
+                if (message == null) {
+                    _state.update { it.copy(error = "This message is no longer in your inbox.") }
+                } else {
+                    showMessage(message)
+                }
+            } catch (error: Throwable) {
+                report(error, preserveBusy = true)
+            }
+        }
     }
 
     fun setFolder(folder: String) = changeMailbox(folder, _state.value.selectedAccountId)
@@ -277,6 +312,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
 
     fun search(query: String, read: Boolean? = null, hasAttachment: Boolean? = null,
                after: String? = null, before: String? = null) {
+        notificationJob?.cancel()
         val filters = parseMailSearch(query, _state.value.selectedAccountId, read, hasAttachment, after, before)
         val active = query.isNotBlank() || read != null || hasAttachment != null || after != null || before != null
         searchJob?.cancel()
@@ -341,6 +377,10 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }
     }
     fun select(message: Message?) {
+        notificationJob?.cancel()
+        showMessage(message)
+    }
+    private fun showMessage(message: Message?) {
         _state.update { state ->
             if (message == null || state.accounts.any { it.id == message.accountId }) state.copy(selected = message) else state
         }

@@ -5,13 +5,6 @@ import android.content.Intent
 import android.os.Bundle
 import java.util.concurrent.atomic.AtomicReference
 
-internal data class NotificationTarget(val id: Long, val owner: String) {
-    fun matches(state: AppState, nowSeconds: Long = System.currentTimeMillis() / 1000): Boolean {
-        val session = state.session ?: return false
-        return session.expiresAt > nowSeconds && owner == "${state.serverUrl}#${session.userId}"
-    }
-}
-
 /**
  * Notification taps are routed through the non-exported [NotificationRouteActivity]
  * instead of trusting extras on the exported launcher activity. The validated

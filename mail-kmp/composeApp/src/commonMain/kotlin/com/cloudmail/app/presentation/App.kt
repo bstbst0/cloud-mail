@@ -145,6 +145,15 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
         fun closeDrawer() {
             if (drawer != null) scope.launch { drawer.close() }
         }
+        LaunchedEffect(state.selected?.id) {
+            if (state.selected != null) {
+                settings = false
+                showDrafts = false
+                if (state.search == null) resetSearch()
+                pendingDelete = null
+                drawer?.close()
+            }
+        }
         LaunchedEffect(showSearch, expanded) { if (!showSearch) workspaceFocus.requestFocus() }
         val navigation: @Composable () -> Unit = {
             NavigationPanel(state, showDrafts, settings, Modifier.width(navigationWidth),

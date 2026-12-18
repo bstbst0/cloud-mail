@@ -29,6 +29,23 @@ import kotlin.test.assertTrue
 import org.jetbrains.skia.Image
 
 class UiSmokeTest {
+    @Test fun notificationLeavesSettingsAndDraftsToShowTheMessage() =
+        runDesktopComposeUiTest(width = 1280, height = 900) {
+            val vm = MailViewModel(UiPlatform())
+            setContent { TestApp(vm) }
+            vm.login("https://fixture.example", "reader@example.com", "test-only-password")
+            waitUntil(timeoutMillis = 10_000) { vm.state.value.messages.isNotEmpty() && !vm.state.value.loading }
+            for (section in listOf("Settings", "Drafts")) {
+                onNodeWithText(section).performClick()
+                waitForIdle()
+                assertEquals(null, vm.state.value.selected)
+                runOnIdle { vm.openNotification(NotificationTarget(1, "https://fixture.example#1")) }
+                waitUntil(timeoutMillis = 10_000) { vm.state.value.selected?.id == 1L }
+                onNodeWithText("Reply").assertIsDisplayed()
+                onAllNodesWithText("Inbox").filterToOne(isSelected()).assertExists()
+            }
+        }
+
     @Test fun wideSettingsScrollsFromTheRightMarginAndKeepsLargeNavigationLabelsReadable() =
         runDesktopComposeUiTest(width = 2020, height = 740) {
             val vm = MailViewModel(UiPlatform())
