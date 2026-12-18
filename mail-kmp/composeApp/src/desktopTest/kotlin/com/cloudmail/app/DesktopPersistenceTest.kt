@@ -7,6 +7,35 @@ import java.nio.file.Files
 import kotlin.test.*
 
 class DesktopPersistenceTest {
+    @Test fun publishedPagesReusePreviewsAndApplyUpdatesInCommitOrder() {
+        val base = TestPlatform(io.ktor.client.HttpClient(testEngine { error("Network unused") }))
+        var decryptions = 0
+        val store = MailStore(object : PlatformServices by base {
+            override fun decrypt(bytes: ByteArray): ByteArray {
+                decryptions++
+                return base.decrypt(bytes)
+            }
+        }).apply { owner = "reader" }
+        val accounts = listOf(Account(1, "reader@example.invalid"))
+        val original = Message(1, 1, text = "Original", html = "<p>Original</p>")
+        store.merge(SyncPage(listOf(original), accounts, "first", true, reset = true))
+        val first = store.mailbox()
+        store.merge(SyncPage(listOf(original.copy(text = "Changed"), Message(2, 1)), accounts, "second", true))
+        store.merge(SyncPage(listOf(original.copy(text = "Latest"), Message(2, 0, deleted = true)), accounts, "third", false))
+        decryptions = 0
+        val current = store.mailbox()
+        assertEquals(0, decryptions)
+        assertEquals("Original", first.getValue(1).text)
+        assertEquals(1, first.size)
+        assertEquals("Latest", current.getValue(1).text)
+        assertTrue(current.getValue(1).html.isEmpty())
+        assertTrue(current.getValue(2).deleted)
+        assertSame(current, store.mailbox())
+        store.merge(SyncPage(emptyList(), emptyList(), "revoked", false))
+        assertTrue(store.mailbox().isEmpty())
+        base.httpClient().close()
+    }
+
     @Test fun warmSummariesTrackChangesFromOtherConnectionsAndNeverCrossSessions() {
         val directory = Files.createTempDirectory("mail-index")
         val file = directory.resolve("mail.db").toFile()
@@ -32,6 +61,7 @@ class DesktopPersistenceTest {
             writer.merge(SyncPage(emptyList(), accounts, "quiet", false))
             assertSame(initial, reader.mailbox())
             writer.saveMessage(mail.copy(text = "Edited"))
+            reader.merge(SyncPage(listOf(Message(3, 1)), accounts, "continue", true))
             assertEquals("Edited", reader.mailbox()[2]?.text)
             val action = PendingAction("read-message", 2, "read", true)
             reader.queue(action, mail.copy(read = true))
