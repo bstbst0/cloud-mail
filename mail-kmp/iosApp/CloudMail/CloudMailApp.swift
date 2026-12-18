@@ -42,7 +42,17 @@ final class MailDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
         do { try BGTaskScheduler.shared.submit(request) } catch { /* OS may deny background time; foreground/manual sync remains available. */ }
     }
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
-        if let value = response.notification.request.content.userInfo["messageId"] as? String, let id = Int64(value) { IosLifecycle().openMessage(id: id) }
-        completionHandler()
+        let request = response.notification.request
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+              let value = request.content.userInfo["messageId"] as? String,
+              let id = Int64(value), id > 0 else {
+            completionHandler()
+            return
+        }
+        let identifier = request.identifier
+        DispatchQueue.main.async {
+            IosLifecycle().openMessage(id: id, identifier: identifier)
+            completionHandler()
+        }
     }
 }

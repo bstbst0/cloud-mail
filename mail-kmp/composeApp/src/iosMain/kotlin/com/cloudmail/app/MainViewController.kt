@@ -10,9 +10,9 @@ import platform.UIKit.UIViewController
 import platform.UserNotifications.*
 
 private var foregroundModel: MailViewModel? = null
-private val pendingMessage = mutableStateOf<Long?>(null)
+private var pendingMessage: NotificationTarget? = null
 fun MainViewController(): UIViewController = ComposeUIViewController {
-    val model = remember { MailViewModel(IosPlatform()).also { foregroundModel = it } }
+    val model = remember { MailViewModel(IosPlatform()) }
     val state by model.state.collectAsState()
     LaunchedEffect(state.session?.userId) {
         if (state.session != null && !NSUserDefaults.standardUserDefaults.boolForKey("notification-requested")) {
@@ -20,10 +20,11 @@ fun MainViewController(): UIViewController = ComposeUIViewController {
             UNUserNotificationCenter.currentNotificationCenter().requestAuthorizationWithOptions(UNAuthorizationOptionAlert or UNAuthorizationOptionBadge or UNAuthorizationOptionSound) { _, _ -> }
         }
     }
-    LaunchedEffect(pendingMessage.value, state.messages) {
-        pendingMessage.value?.let { id -> state.messages.find { it.id == id }?.let { model.select(it); pendingMessage.value = null } }
-    }
     DisposableEffect(model) {
+        foregroundModel = model
+        val target = pendingMessage
+        pendingMessage = null
+        target?.let(model::openNotification)
         onDispose {
             if (foregroundModel === model) foregroundModel = null
             model.dispose()
@@ -33,7 +34,12 @@ fun MainViewController(): UIViewController = ComposeUIViewController {
 }
 class IosLifecycle {
     fun refresh() { foregroundModel?.refresh() }
-    fun openMessage(id: Long) { pendingMessage.value = id; foregroundModel?.refresh() }
+    fun openMessage(id: Long, identifier: String) {
+        val current = runCatching { NotificationRouting.currentOwner(IosPlatform()::secret) }.getOrNull()
+        val target = NotificationRouting.resolveIdentifier(id, identifier, current) ?: return
+        val model = foregroundModel
+        if (model == null) pendingMessage = target else model.openNotification(target)
+    }
 }
 /** APNs is optional. BGAppRefresh polls within the background time granted by the OS. */
 class BackgroundSync {
@@ -86,9 +92,7 @@ class BackgroundSync {
 }
 internal object IosNotifications {
     fun show(platform: PlatformServices, messages: List<Message>) {
-        val session = platform.secret("session")?.let { MailJson.decodeFromString<Session>(it) } ?: return
-        if (session.expiresAt <= NSDate().timeIntervalSince1970.toLong()) return
-        val owner = "${platform.secret("server")}#${session.userId}"
+        val owner = NotificationRouting.currentOwner(platform::secret) ?: return
         val key = "notified-$owner"
         val seen = platform.secret(key)?.split(',')?.toMutableSet() ?: mutableSetOf()
         val center = UNUserNotificationCenter.currentNotificationCenter()
@@ -100,7 +104,7 @@ internal object IosNotifications {
                 setSound(UNNotificationSound.defaultSound)
                 setUserInfo(mapOf("messageId" to message.id.toString()))
             }
-            val request = UNNotificationRequest.requestWithIdentifier("$owner#${message.id}", content, null)
+            val request = UNNotificationRequest.requestWithIdentifier(NotificationTarget(message.id, owner).identifier, content, null)
             center.addNotificationRequest(request) { _ -> }
             seen += message.id.toString()
         }
