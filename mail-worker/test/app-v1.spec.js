@@ -380,7 +380,7 @@ describe('Additive mail organization with archive, spam and important', () => {
 
  it('files and unfiles archive and spam idempotently with direct moves',async () => {
   const first=await request('/app/v1/actions',tokens[1],'POST',org('archive',true));
-  expect(first.data.message.folder).toBe('archive');
+  expect(first.data.message).toMatchObject({folder:'archive',starred:false});
   expect((await request('/app/v1/actions',tokens[1],'POST',org('archive',true))).code).toBe(200);
   expect((await request('/app/v1/actions',tokens[1],'POST',{...org('archive',true),value:false})).code).toBe(409);
   expect((await orgRow(11)).folder).toBe('archive');
@@ -393,6 +393,31 @@ describe('Additive mail organization with archive, spam and important', () => {
   const right=await request('/app/v1/actions',tokens[1],'POST',org('spam',false,11,'fixture-unfile-right'));
   expect(right.data.message.folder).toBe('inbox');
   expect(await orgRow(11)).toBeNull();
+ });
+
+ it('maintains star state independently on every filing and unfiling path',async () => {
+  const act = async (kind, value, id) => {
+   const result = await request('/app/v1/actions',tokens[1],'POST',org(kind,value,11,id));
+   expect(result.code).toBe(200);
+   return result.data.message;
+  };
+  for (const kind of ['important','archive','spam']) {
+   expect((await act(kind,true,`first-${kind}`)).starred).toBe(false);
+   await act('star',true,`star-${kind}`);
+   expect((await act(kind,false,`remove-${kind}`)).starred).toBe(true);
+   await act('star',false,`unstar-${kind}`);
+  }
+ });
+
+ it('never files deleted mail or consumes the rejected operation ID',async () => {
+  await env.db.prepare('UPDATE email SET is_del=1 WHERE email_id=11').run();
+  for(const kind of ['important','archive','spam']) {
+   expect((await request('/app/v1/actions',tokens[1],'POST',org(kind,true))).code).toBe(404);
+  }
+  expect(await orgRow(11)).toBeNull();
+  expect(await env.db.prepare('SELECT 1 FROM app_action WHERE user_id=1').first()).toBeNull();
+  await env.db.prepare('UPDATE email SET is_del=0 WHERE email_id=11').run();
+  expect((await request('/app/v1/actions',tokens[1],'POST',org('archive',true))).data.message.folder).toBe('archive');
  });
 
  it('keeps important independent of folder and allows it on sent mail',async () => {
@@ -432,7 +457,13 @@ describe('Additive mail organization with archive, spam and important', () => {
   expect(await ids('folder=spam')).toEqual([12]);
   expect(await ids('folder=spam&important=true')).toEqual([12]);
   expect(await ids('folder=spam&important=false')).toEqual([]);
-  expect(await ids('folder=important')).toEqual([12]);
+  await request('/app/v1/actions',tokens[1],'POST',org('star',true,12,'fixture-f-star'));
+  expect(await ids('folder=spam&starred=true')).toEqual([12]);
+  expect(await ids('folder=starred')).toEqual([]);
+  expect(await ids('folder=important')).toEqual([]);
+  expect(await ids('important=true')).toEqual([]);
+  await request('/app/v1/actions',tokens[1],'POST',org('important',true,11,'fixture-f-imp-archive'));
+  expect(await ids('folder=important')).toEqual([11]);
   expect((await request('/app/v1/messages?folder=trash',tokens[1])).code).toBe(400);
   expect((await request('/app/v1/messages?important=maybe',tokens[1])).code).toBe(400);
  });
@@ -449,6 +480,37 @@ describe('Additive mail organization with archive, spam and important', () => {
   expect(await orgRow(12)).toBeNull();
   await env.db.prepare('UPDATE email SET user_id=2,account_id=2 WHERE email_id=11').run();
   expect(await orgRow(11)).toBeNull();
+ });
+
+ it('reserves the winning operation only once and preserves filing on migration replay',async () => {
+  const changes = () => env.db.prepare('SELECT COUNT(*) AS n FROM app_change_log WHERE user_id=1 AND message_id=11').first('n');
+  const initial = await changes();
+  const submit = kind => request('/app/v1/actions', tokens[1], 'POST', org(kind, true, 11, 'fixture-org-same'));
+  const attempts = await Promise.all(['archive','spam','archive','spam'].map(submit));
+  expect(attempts.map(r => r.code).sort()).toEqual([200,200,409,409]);
+  const filed = await orgRow(11);
+  for (const result of attempts.filter(r => r.code===200)) expect(result.data.message.folder).toBe(filed.folder);
+  expect(await changes()).toBe(initial+1);
+  const migration = env.TEST_MIGRATIONS.find(m => m.name === '0003_app_organization.sql');
+  await env.db.batch(migration.queries.map(sql => env.db.prepare(sql)));
+  expect(await orgRow(11)).toEqual(filed);
+  expect(await changes()).toBe(initial+1);
+  await expect(env.db.prepare("UPDATE app_mail_organization SET folder='other'").run()).rejects.toThrow(/CHECK/);
+  await expect(env.db.prepare("UPDATE app_mail_organization SET important=2").run()).rejects.toThrow(/CHECK/);
+  expect(await orgRow(11)).toEqual(filed);
+ });
+
+ it('rolls back filing and sync events if saving the operation fails',async () => {
+  const top = () => env.db.prepare('SELECT MAX(seq) AS seq FROM app_change_log').first('seq');
+  const before = await top();
+  await env.db.prepare("CREATE TRIGGER fail_org BEFORE INSERT ON app_action BEGIN SELECT RAISE(ABORT,'fixture'); END").run();
+  const sendAction = () => request('/app/v1/actions', tokens[1], 'POST', org('archive',true));
+  expect((await sendAction()).code).toBe(500);
+  expect(await orgRow(11)).toBeNull();
+  expect(await top()).toBe(before);
+  await env.db.prepare('DROP TRIGGER fail_org').run();
+  expect((await sendAction()).code).toBe(200);
+  expect(await orgRow(11)).toEqual({folder:'archive',important:0});
  });
 
  it('degrades cleanly when the migration is rolled back',async () => {
