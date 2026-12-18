@@ -7,6 +7,50 @@ import java.nio.file.Files
 import kotlin.test.*
 
 class DesktopPersistenceTest {
+    @Test fun lastChunkedRowBelongsToTheSnapshotThatReturnedTheFirstRow() {
+        val directory = Files.createTempDirectory("mail-snapshot")
+        val url = "jdbc:sqlite:${directory.resolve("mail.db")}?journal_mode=WAL"
+        val base = TestPlatform(io.ktor.client.HttpClient(testEngine { error("Network unused") }))
+        val readDriver = JdbcSqliteDriver(url)
+        val writeDriver = JdbcSqliteDriver(url)
+        try {
+            MailDatabase.Schema.create(writeDriver)
+            val writer = MailStore(object : PlatformServices by base {
+                override fun databaseDriver() = writeDriver
+            }).apply { owner = "reader" }
+            var concurrentCommit: (() -> Unit)? = null
+            val reader = MailStore(object : PlatformServices by base {
+                override fun databaseDriver() = readDriver
+                override fun decrypt(bytes: ByteArray): ByteArray {
+                    concurrentCommit?.let { commit ->
+                        concurrentCommit = null
+                        commit()
+                    }
+                    return base.decrypt(bytes)
+                }
+            }).apply { owner = "reader" }
+            val accounts = listOf(Account(1, "reader@example.invalid"))
+            val first = Message(1, 1, subject = "previous")
+            val last = Message(2, 1, subject = "previous", html = "a".repeat(1_048_576))
+            val updated = first.copy(subject = "current")
+            for (replacement in listOf("b".repeat(1_048_576), "small", null)) {
+                val next = listOfNotNull(updated, replacement?.let { last.copy(subject = "current", html = it) })
+                writer.merge(SyncPage(listOf(first, last), accounts, "before", false, reset = true))
+                concurrentCommit = { writer.merge(SyncPage(next, accounts, "after", false, reset = true)) }
+                val snapshot = reader.messages().sortedBy { it.id }
+                assertNull(concurrentCommit)
+                assertEquals(listOf("previous", "previous"), snapshot.map { it.subject })
+                assertTrue(last.html == snapshot.last().html)
+                assertEquals(next.map { it.subject }, reader.messages().sortedBy { it.id }.map { it.subject })
+            }
+        } finally {
+            readDriver.close()
+            writeDriver.close()
+            base.httpClient().close()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun publishedPagesReusePreviewsAndApplyUpdatesInCommitOrder() {
         val base = TestPlatform(io.ktor.client.HttpClient(testEngine { error("Network unused") }))
         var decryptions = 0

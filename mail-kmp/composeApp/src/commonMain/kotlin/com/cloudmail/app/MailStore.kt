@@ -78,7 +78,8 @@ class MailStore(private val platform: PlatformServices) {
         return decode(partition, kind, id, row.byteCount, row.payload)
     }
 
-    private inline fun <reified T : Any> forEachEntry(kind: String, crossinline consume: (T) -> Unit) {
+    // A nested slice query must use the same connection and snapshot as the outer cursor.
+    private inline fun <reified T : Any> forEachEntry(kind: String, crossinline consume: (T) -> Unit) = db.transaction {
         val partition = owner
         db.cacheQueries.entries(WINDOW_BYTES, partition, kind) { id, byteCount, payload ->
             decode<T>(partition, kind, id, byteCount, payload)?.let(consume)
