@@ -4,6 +4,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.cloudmail.app.AppState
 import com.cloudmail.app.Draft
+import com.cloudmail.app.inFolder
 
 private const val MaxSuggestions = 4
 private val separators = charArrayOf(',', ';')
@@ -40,9 +41,7 @@ internal fun visibleRecipientContacts(state: AppState, accountId: Long): List<Re
     }
     for (message in state.messages) {
         if (message.deleted || message.accountId != accountId) continue
-        if (state.folder == "star") {
-            if (!message.starred) continue
-        } else if (message.folder != state.folder) continue
+        if (state.search == null && !message.inFolder(state.folder)) continue
         add(message.fromAddress, message.fromName)
         message.to.forEach { add(it) }
         message.cc.forEach { add(it) }

@@ -5,6 +5,11 @@ import io.ktor.client.engine.mock.*
 import io.ktor.http.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
+import kotlinx.coroutines.flow.first
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.*
 
 class ViewModelTest {
@@ -373,6 +378,93 @@ class ViewModelTest {
         assertEquals(listOf(1L), vm.state.value.messages.map { it.id }); assertTrue(vm.state.value.offline)
         vm.logout(); runCurrent()
     }
+    @Test fun temporaryServerFailureShowsSavedMailButPermissionErrorsDoNot() = runTest {
+        val account = Account(1, "reader@example.test")
+        var status = HttpStatusCode.ServiceUnavailable
+        var attempts = 0
+        val client = HttpClient(testEngine { request ->
+            val response = when (request.url.encodedPath.substringAfterLast('/')) {
+                "login" -> MailJson.encodeToString(Session("fixture", 1, account.email, Long.MAX_VALUE))
+                "sync" -> MailJson.encodeToString(SyncPage(listOf(Message(9, 1, subject = "Saved")), listOf(account), "cursor", false))
+                "messages" -> {
+                    attempts++
+                    return@testEngine respond("", status)
+                }
+                else -> "null"
+            }
+            respond("""{"code":200,"data":$response}""")
+        })
+        val vm = newViewModel(TestPlatform(client))
+        vm.login("https://cloud.test", account.email, "fixture")
+        vm.search("Saved")
+        advanceTimeBy(2500)
+        assertEquals(3, attempts)
+        assertEquals(listOf(9L), vm.state.value.messages.map { it.id })
+        assertTrue(vm.state.value.error.orEmpty().contains("saved mail"))
+        assertFalse(vm.state.value.offline)
+        status = HttpStatusCode.Forbidden
+        vm.search("Saved")
+        advanceTimeBy(500)
+        assertTrue(vm.state.value.messages.isEmpty())
+        assertTrue(vm.state.value.error.orEmpty().contains("permission"))
+        vm.logout()
+    }
+
+    @Test fun accountRevocationWhileAnOfflineSearchIsDecryptingCannotRepublishOldMail() {
+        val pause = AtomicBoolean(false)
+        val revoke = AtomicBoolean(false)
+        val reading = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val home = Account(1, "home@example.test")
+        val work = Account(2, "work@example.test")
+        val message = Message(77, 2, subject = "Work receipt", read = true)
+        val client = HttpClient(testEngine { request ->
+            if (request.url.encodedPath.endsWith("/messages")) return@testEngine respond("""{"code":0}""")
+            val page = if (revoke.get()) SyncPage(emptyList(), listOf(home), "revoked", false)
+                else SyncPage(listOf(message), listOf(home, work), "both", false)
+            respond("""{"code":200,"data":${MailJson.encodeToString(page)}}""")
+        })
+        val platform = TestPlatform(client).apply {
+            putSecret("server", "https://cloud.test")
+            putSecret("session", MailJson.encodeToString(Session("fixture", 1, home.email, Long.MAX_VALUE)))
+        }
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
+            Dispatchers.setMain(main)
+            val vm = MailViewModel(object : PlatformServices by platform {
+                override val cacheDispatcher = Dispatchers.Default
+                override fun decrypt(bytes: ByteArray): ByteArray {
+                    val value = platform.decrypt(bytes)
+                    if (message.subject in value.decodeToString() && pause.compareAndSet(true, false)) {
+                        reading.countDown()
+                        check(resume.await(15, TimeUnit.SECONDS))
+                    }
+                    return value
+                }
+            })
+            try {
+                runBlocking {
+                    withTimeout(10_000) { vm.state.first { it.messages.size == 1 && !it.loading } }
+                    pause.set(true)
+                    withContext(main) { vm.search("receipt") }
+                    assertTrue(reading.await(5, TimeUnit.SECONDS))
+                    revoke.set(true)
+                    withContext(main) { vm.refresh() }
+                    withTimeout(10_000) { vm.state.first { it.accounts == listOf(home) && !it.loading } }
+                    resume.countDown()
+                    val result = withTimeout(10_000) { vm.state.first { !it.searching } }
+                    assertTrue(result.messages.isEmpty())
+                    assertEquals(listOf(home), result.accounts)
+                    vm.select(message)
+                    assertNull(vm.state.value.selected)
+                }
+            } finally {
+                resume.countDown()
+                vm.dispose()
+                Dispatchers.resetMain()
+            }
+        }
+    }
+
     @Test fun openingSearchResultPreservesResultsAndAccountRevocationRemovesThem() = runTest {
         var revoked = false
         val found = Message(1, 1, subject = "match", read = true)

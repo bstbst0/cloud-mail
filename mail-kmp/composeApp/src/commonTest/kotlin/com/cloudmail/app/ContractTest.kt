@@ -1,6 +1,15 @@
 package com.cloudmail.app
 import kotlin.test.*
 class ContractTest {
+    @Test fun offlineSearchUsesOriginalHtmlAndPreservesQuotedSearchTerms() {
+        val message = Message(7, 1, html = """<img src="data:image/png;base64,AAAA">""",
+            cachedHtmlSource = """<img src="cid:original">""")
+        assertFalse(MailSearch("base64").matches(message))
+        assertTrue(MailSearch("cid:original").matches(message))
+        assertEquals("""subject:"Update is:read" is:starred""",
+            withoutSearchFilter("""subject:"Update is:read" is:starred IS:Read""", "is", setOf("read", "unread")))
+    }
+
     @Test fun typedSearchCombinesOperatorsWithPlainTextWithoutCrossingAccountOrBccBoundaries() {
         val search = parseMailSearch("""FROM:"Ana Smith" to:team subject:"New role" is:starred in:sent update""", 5)
         val message = Message(9, 5, fromName = "Ana Smith", subject = "NEW ROLE",

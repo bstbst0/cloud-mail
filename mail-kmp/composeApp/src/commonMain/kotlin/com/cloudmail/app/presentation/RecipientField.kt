@@ -30,7 +30,7 @@ internal fun rememberRecipientContacts(state: AppState, accountId: Long): List<R
     // appear under a different sender, even while the new index is being prepared.
     val contacts = remember(
         state.serverUrl, state.session, state.accounts, accountId,
-        state.selectedAccountId, state.folder, state.searching, state.messages,
+        state.selectedAccountId, state.folder, state.search, state.searching, state.messages,
     ) { mutableStateOf(emptyList<RecipientContact>()) }
     LaunchedEffect(contacts) {
         contacts.value = withContext(Dispatchers.Default) { visibleRecipientContacts(state, accountId) }
@@ -88,7 +88,10 @@ internal fun RecipientField(
                     when (event.key) {
                         Key.DirectionDown -> highlighted = (highlighted + 1) % matches.size
                         Key.DirectionUp -> highlighted = if (highlighted <= 0) matches.lastIndex else highlighted - 1
-                        Key.Enter, Key.NumPadEnter -> choose(matches[highlighted.coerceAtLeast(0)])
+                        Key.Enter, Key.NumPadEnter -> {
+                            val selected = matches.getOrNull(highlighted)
+                            if (selected == null) dismissed = true else choose(selected)
+                        }
                         Key.Escape -> dismissed = true
                         else -> return@onPreviewKeyEvent false
                     }

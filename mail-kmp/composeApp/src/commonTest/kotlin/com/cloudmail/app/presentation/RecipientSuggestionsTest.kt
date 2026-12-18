@@ -41,6 +41,8 @@ class RecipientSuggestionsTest {
             listOf("sent@example.test", "copy@example.test"),
             visibleRecipientContacts(state.copy(folder = "sent"), 1).map { it.address },
         )
+        val results = state.copy(search = com.cloudmail.app.MailSearch(""), messages = listOf(state.messages.last()))
+        assertEquals(listOf("sent@example.test", "copy@example.test"), visibleRecipientContacts(results, 1).map { it.address })
         assertEquals(
             listOf("colleague@example.test", "team@example.test"),
             visibleRecipientContacts(state, 2).map { it.address },

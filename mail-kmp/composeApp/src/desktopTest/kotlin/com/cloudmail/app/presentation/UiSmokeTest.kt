@@ -89,6 +89,13 @@ class UiSmokeTest {
         onNodeWithText("Unread").performClick()
         waitUntil(timeoutMillis = 10_000) { vm.state.value.search?.read == false && !vm.state.value.searching }
         screenshot("search-medium")
+        onNodeWithText("from:sender@example.com").performClick().performTextReplacement("is:read")
+        onNodeWithText("is:read").performKeyInput { pressKey(Key.Enter) }
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.search?.read == true && !vm.state.value.searching }
+        onNodeWithText("Unread").assertIsNotSelected().performClick()
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.search?.read == false && !vm.state.value.searching }
+        onNodeWithText("Unread").assertIsSelected()
+        onNodeWithText("is:read").assertDoesNotExist()
         onNodeWithContentDescription("Close search").performClick()
         onNodeWithText("Welcome to your cloud").assertIsDisplayed()
     }

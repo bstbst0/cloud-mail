@@ -36,7 +36,8 @@ data class MailSearch(
     fun matches(message: Message): Boolean {
         if (!matchesFields(message)) return false
         if (phrase.isEmpty()) return true
-        return listOf(message.subject, message.fromAddress, message.fromName, message.text, message.html)
+        val originalHtml = message.cachedHtmlSource.ifEmpty { message.html }
+        return listOf(message.subject, message.fromAddress, message.fromName, message.text, originalHtml)
             .any { it.contains(phrase, true) } ||
             message.to.any { it.contains(phrase, true) } || message.cc.any { it.contains(phrase, true) } ||
             (message.folder == "sent" && message.bcc.any { it.contains(phrase, true) })
@@ -63,6 +64,12 @@ internal fun Message.inFolder(folder: String): Boolean = when (folder) {
 }
 
 private val searchToken = Regex("""(?<!\S)(from|to|cc|bcc|subject|is|in|has|after|before):(?:"([^"]+)"|([^\s"]+))(?=\s|$)""", RegexOption.IGNORE_CASE)
+
+internal fun withoutSearchFilter(query: String, key: String, values: Set<String>): String =
+    searchToken.replace(query) { token ->
+        val operand = token.groupValues[2].ifEmpty { token.groupValues[3] }
+        if (key.equals(token.groupValues[1], true) && operand.lowercase() in values) "" else token.value
+    }.trim()
 
 internal fun parseMailSearch(
     query: String,

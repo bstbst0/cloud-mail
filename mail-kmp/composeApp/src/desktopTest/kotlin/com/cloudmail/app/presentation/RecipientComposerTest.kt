@@ -30,6 +30,8 @@ class RecipientComposerTest {
         Message(3, 1, "allegra+support@example.test", "Allegra Support"),
         Message(4, 1, "alex@example.test", "Alex Daniels"),
         Message(5, 1, "alistair@example.test", "Alistair Chen"),
+        Message(6, 1, "ann@example.test", "Ann"),
+        Message(7, 1, "joann@example.test", "Joann"),
     )
     private var accounts = listOf(personal, work)
     private var offline = false
@@ -85,6 +87,19 @@ class RecipientComposerTest {
             assertEquals("alex@example.test", saved.cc)
             assertEquals("copy@example.test", saved.bcc)
             assertEquals(requests, engine.requestHistory.size)
+        }
+
+    @Test fun enterNeverReplacesAnAddressWithoutAnExplicitSelection() =
+        runDesktopComposeUiTest(width = 960, height = 720) {
+            val vm = openComposer()
+            val field = onNodeWithText("To")
+            field.performClick().performTextInput("ann@example.test")
+            val other = suggestion("joann@example.test")
+            waitUntilExactlyOneExists(other, 5000)
+            onNode(other).assertIsNotSelected()
+            field.performKeyInput { pressKey(Key.Enter) }
+            onNode(other).assertDoesNotExist()
+            assertEquals("ann@example.test", vm.state.value.drafts.single().to)
         }
 
     @Test fun keyboardSelectionEditsTheCaretTokenAndEscapeDismissesOnlySuggestions() =

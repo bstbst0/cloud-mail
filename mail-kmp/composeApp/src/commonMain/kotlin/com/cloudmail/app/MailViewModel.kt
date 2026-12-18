@@ -4,6 +4,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class MailViewModel(private val platform: PlatformServices = createPlatformServices()) : ViewModel() {
     private val store = MailStore(platform)
@@ -23,6 +25,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     private var refreshJob: Job? = null
     private var refreshRequested = false
     private var cacheJob: Job? = null
+    private val publicationLock = Mutex()
     private var forwardJob: Job? = null
     init {
         val server = platform.secret("server") ?: platform.defaultServerUrl
@@ -56,10 +59,13 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
             try { publishCacheNow() } catch (error: Throwable) { report(error) }
         }
     }
-    private suspend fun publishCacheNow() = withContext(platform.cacheDispatcher) {
+    private suspend fun publishCacheNow() = publicationLock.withLock {
+        withContext(platform.cacheDispatcher) { publishMailbox() }
+    }
+    private suspend fun publishMailbox() {
         val generation = store.generation
         val snapshot = _state.value
-        if (_state.value.session == null) return@withContext
+        if (snapshot.session == null) return
         val settings = store.settings()
         platform.configureSync(settings.syncMinutes)
         val cached = store.summaries().associateBy { it.id }
@@ -74,7 +80,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }.sortedWith(compareByDescending<Message> { it.receivedAt }.thenByDescending { it.id })
         val drafts = store.drafts().filter { it.accountId in allowed }
         currentCoroutineContext().ensureActive()
-        if (store.generation != generation || _state.value.session == null) return@withContext
+        if (store.generation != generation || _state.value.session == null) return
         _state.update { old ->
             if (old.folder != snapshot.folder || old.selectedAccountId != snapshot.selectedAccountId ||
                 old.search != snapshot.search || old.session == null) return@update old
@@ -207,19 +213,33 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 val page = repository.searchPage(filters, cursor)
                 currentCoroutineContext().ensureActive()
                 _state.update {
-                    if (it.search != filters) return@update it
+                    if (generation != searchGeneration || it.search != filters) return@update it
                     val existing = if (cursor == null) emptyList() else it.messages
-                    it.copy(messages = (existing + page.messages).distinctBy { message -> message.id },
+                    val allowed = it.accounts.map { account -> account.id }.toSet()
+                    it.copy(messages = (existing + page.messages).filter { message -> message.accountId in allowed }
+                        .distinctBy { message -> message.id },
                         nextSearchPage = page.next, offline = false)
                 }
             } catch (error: Throwable) {
                 currentCoroutineContext().ensureActive()
-                if (error is MailException && error.code == 0) {
-                    val local = withContext(platform.cacheDispatcher) {
-                        val accounts = store.accounts().map { it.id }.toSet()
-                        store.summaries(filters).filter { it.accountId in accounts }.sortedByDescending { it.id }
+                if (error is MailException && error.transient) {
+                    try {
+                        val local = withContext(platform.cacheDispatcher) {
+                            val accounts = store.accounts().map { it.id }.toSet()
+                            store.summaries(filters).filter { it.accountId in accounts }.sortedByDescending { it.id }
+                        }
+                        currentCoroutineContext().ensureActive()
+                        _state.update { state ->
+                            if (generation != searchGeneration || state.search != filters) return@update state
+                            // A sync may revoke an address while the old cache rows are being decrypted.
+                            val allowed = state.accounts.map { it.id }.toSet()
+                            state.copy(messages = local.filter { it.accountId in allowed }, nextSearchPage = null,
+                                offline = error.code == 0,
+                                error = if (error.code == 0) null else "Search is temporarily unavailable. Showing saved mail.")
+                        }
+                    } catch (failure: Throwable) {
+                        report(failure, preserveBusy = true)
                     }
-                    _state.update { if (it.search == filters) it.copy(messages = local, nextSearchPage = null, offline = true) else it }
                 } else report(error, preserveBusy = true)
             } finally {
                 if (generation == searchGeneration) _state.update { it.copy(searching = false) }
@@ -227,12 +247,18 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }
     }
     fun select(message: Message?) {
-        _state.update { it.copy(selected = message) }
+        _state.update { state ->
+            if (message == null || state.accounts.any { it.id == message.accountId }) state.copy(selected = message) else state
+        }
         if (message == null) return
+        if (_state.value.selected?.id != message.id) return
         if (!message.read) markRead(message, true)
         sessionScope.launch { try {
             withContext(platform.cacheDispatcher) { store.message(message.id) }?.let { cached ->
-                if (_state.value.selected?.id == message.id) _state.update { it.copy(selected = cached) }
+                _state.update { state ->
+                    if (state.selected?.id == message.id && state.accounts.any { it.id == cached.accountId } && !cached.deleted)
+                        state.copy(selected = cached) else state
+                }
             }
             repository.detail(message.id); currentCoroutineContext().ensureActive(); publishCache() } catch (error: Throwable) { report(error) } }
     }

@@ -19,6 +19,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.cloudmail.app.AppState
 import com.cloudmail.app.MailViewModel
+import com.cloudmail.app.parseMailSearch
+import com.cloudmail.app.withoutSearchFilter
 
 @Stable
 internal class SearchInput(initialQuery: String = "") {
@@ -30,6 +32,9 @@ internal class SearchInput(initialQuery: String = "") {
     var before by mutableStateOf("")
 
     fun submit(vm: MailViewModel) {
+        val typed = parseMailSearch(query, null)
+        if (typed.read != null) unread = false
+        if (typed.hasAttachment != null) attachments = false
         vm.search(query, read = false.takeIf { unread }, hasAttachment = true.takeIf { attachments },
             after = after.trim().takeIf { dates && it.isNotBlank() },
             before = before.trim().takeIf { dates && it.isNotBlank() })
@@ -40,6 +45,9 @@ internal class SearchInput(initialQuery: String = "") {
 internal fun MailSearchBar(state: AppState, input: SearchInput, onClose: () -> Unit, onSearch: () -> Unit) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
+    val typed = remember(input.query) { parseMailSearch(input.query, null) }
+    val unread = typed.read?.not() ?: input.unread
+    val attachments = typed.hasAttachment ?: input.attachments
     LaunchedEffect(Unit) { focus.requestFocus() }
     fun submit() {
         keyboard?.hide()
@@ -72,8 +80,16 @@ internal fun MailSearchBar(state: AppState, input: SearchInput, onClose: () -> U
             senders.forEach { sender ->
                 AssistChip(onClick = { input.query = "from:$sender"; submit() }, label = { Text("From $sender") })
             }
-            FilterChip(selected = input.unread, onClick = { input.unread = !input.unread; submit() }, label = { Text("Unread") })
-            FilterChip(selected = input.attachments, onClick = { input.attachments = !input.attachments; submit() }, label = { Text("Has attachments") })
+            FilterChip(selected = unread, onClick = {
+                input.query = withoutSearchFilter(input.query, "is", setOf("read", "unread"))
+                input.unread = !unread
+                submit()
+            }, label = { Text("Unread") })
+            FilterChip(selected = attachments, onClick = {
+                input.query = withoutSearchFilter(input.query, "has", setOf("attachment"))
+                input.attachments = !attachments
+                submit()
+            }, label = { Text("Has attachments") })
             FilterChip(selected = input.dates, onClick = {
                 input.dates = !input.dates
                 if (!input.dates) submit()

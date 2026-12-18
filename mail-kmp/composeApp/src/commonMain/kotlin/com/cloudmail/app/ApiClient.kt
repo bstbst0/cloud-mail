@@ -10,7 +10,11 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 val MailJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-class MailException(val code: Int, message: String) : Exception(message)
+class MailException(
+    val code: Int,
+    message: String,
+    val transient: Boolean = code == 0 || code == 429 || code in 500..599
+) : Exception(message)
 @Serializable private data class Envelope<T>(val code: Int, val message: String = "", val data: T? = null)
 @Serializable private data class LoginRequest(val email: String, val password: String)
 @Serializable data class MessagePage(val messages: List<Message>, val next: String? = null)
@@ -41,10 +45,10 @@ class ApiClient(val client: HttpClient, private val server: String, private val 
             }
             if (method == HttpMethod.Get && response.status.value in listOf(429, 502, 503, 504) && attempt++ < 2) { response.bodyAsChannel().cancel(null); delay(retryDelay(response, attempt)); continue }
             if (response.status.value !in 200..299) throw MailException(response.status.value, when (response.status.value) { 401 -> "Session expired. Sign in again."; 403 -> "You do not have permission for this operation."; else -> "Server request failed (${response.status.value})." })
-            val envelope = try { MailJson.decodeFromString<Envelope<T>>(response.bodyAsText()) } catch (e: Exception) { if(e is kotlinx.coroutines.CancellationException) throw e; throw MailException(500, "The server returned an incompatible response.") }
+            val envelope = try { MailJson.decodeFromString<Envelope<T>>(response.bodyAsText()) } catch (e: Exception) { if(e is kotlinx.coroutines.CancellationException) throw e; throw MailException(500, "The server returned an incompatible response.", transient = false) }
             if (envelope.code != 200) throw MailException(envelope.code, envelope.message.take(250))
             if (envelope.data == null && allowEmpty) return kotlinx.serialization.json.JsonNull as T
-            return envelope.data ?: throw MailException(500, "The server returned an empty response.")
+            return envelope.data ?: throw MailException(500, "The server returned an empty response.", transient = false)
         }
     }
     suspend fun login(email: String, password: String) = request<Session>(HttpMethod.Post, "login", MailJson.encodeToString(LoginRequest(email, password)))
@@ -75,7 +79,7 @@ class ApiClient(val client: HttpClient, private val server: String, private val 
         page.next?.let { next ->
             val id = next.toLongOrNull()
             if (id == null || id <= 0 || (cursor != null && id >= cursor.toLong())) {
-                throw MailException(502, "Search did not advance. Please try again.")
+                throw MailException(502, "Search did not advance. Please try again.", transient = false)
             }
         }
         return page
