@@ -14,16 +14,18 @@
         <span class="form-desc" v-if="show === 'login'">{{ $t('loginTitle') }}</span>
         <span class="form-desc" v-else>{{ $t('regTitle') }}</span>
         <div v-show="show === 'login'">
-          <el-input :class="settingStore.settings.loginDomain === 0 ? 'email-input' : ''" v-model="form.email"
-                    type="text" :placeholder="$t('emailAccount')" autocomplete="off">
+          <label class="field-label" for="login-email">{{ $t('emailAccount') }}</label>
+          <el-input id="login-email" :class="settingStore.settings.loginDomain === 0 ? 'email-input' : ''" v-model="form.email"
+                    type="text" :placeholder="$t('emailAccount')" autocomplete="username" name="username">
             <template #append v-if="settingStore.settings.loginDomain === 0">
-              <div @click.stop="openSelect">
+              <button type="button" class="suffix-trigger" :aria-label="$t('select')" @click.stop="openSelect">
                 <el-select
                     v-if="show === 'login'"
                     ref="mySelect"
                     v-model="suffix"
                     :placeholder="$t('select')"
                     class="select"
+                    tabindex="-1"
                 >
                   <el-option
                       v-for="item in domainList"
@@ -32,14 +34,15 @@
                       :value="item"
                   />
                 </el-select>
-                <div style="color: var(--el-text-color-primary)">
+                <span class="suffix-text">
                   <span>{{ suffix }}</span>
                   <Icon class="setting-icon" icon="mingcute:down-small-fill" width="20" height="20"/>
-                </div>
-              </div>
+                </span>
+              </button>
             </template>
           </el-input>
-          <el-input v-model="form.password" :placeholder="$t('password')" type="password" autocomplete="off">
+          <label class="field-label" for="login-password">{{ $t('password') }}</label>
+          <el-input id="login-password" v-model="form.password" :placeholder="$t('password')" type="password" autocomplete="current-password" name="password">
           </el-input>
           <el-button class="btn" type="primary" @click="submit" :loading="loginLoading" :disabled="oauthProcessing"
           >{{ $t('loginBtn') }}
@@ -85,8 +88,9 @@
           />
         </div>
         <div v-show="show !== 'login'">
-          <el-input class="email-input" v-model="registerForm.email" type="text" :placeholder="$t('emailAccount')"
-                    autocomplete="off">
+          <label class="field-label" for="register-email">{{ $t('emailAccount') }}</label>
+          <el-input id="register-email" class="email-input" v-model="registerForm.email" type="text" :placeholder="$t('emailAccount')"
+                    autocomplete="username" name="username">
             <template #append>
               <div @click.stop="openSelect">
                 <el-select
@@ -95,6 +99,7 @@
                     v-model="suffix"
                     :placeholder="$t('select')"
                     class="select"
+                    tabindex="-1"
                 >
                   <el-option
                       v-for="item in domainList"
@@ -110,13 +115,16 @@
               </div>
             </template>
           </el-input>
-          <el-input v-model="registerForm.password" :placeholder="$t('password')" type="password" autocomplete="off"/>
-          <el-input v-model="registerForm.confirmPassword" :placeholder="$t('confirmPwd')" type="password"
-                    autocomplete="off"/>
-          <el-input v-if="settingStore.settings.regKey === 0" v-model="registerForm.code" :placeholder="$t('regKey')"
-                    type="text" autocomplete="off"/>
-          <el-input v-if="settingStore.settings.regKey === 2" v-model="registerForm.code"
-                    :placeholder="$t('regKeyOptional')" type="text" autocomplete="off"/>
+          <label class="field-label" for="register-password">{{ $t('password') }}</label>
+          <el-input id="register-password" v-model="registerForm.password" :placeholder="$t('password')" type="password" autocomplete="new-password" name="new-password"/>
+          <label class="field-label" for="register-confirm">{{ $t('confirmPwd') }}</label>
+          <el-input id="register-confirm" v-model="registerForm.confirmPassword" :placeholder="$t('confirmPwd')" type="password"
+                    autocomplete="new-password"/>
+          <template v-if="settingStore.settings.regKey === 0 || settingStore.settings.regKey === 2">
+            <label class="field-label" for="register-code">{{ settingStore.settings.regKey === 0 ? $t('regKey') : $t('regKeyOptional') }}</label>
+            <el-input id="register-code" v-model="registerForm.code" :placeholder="settingStore.settings.regKey === 0 ? $t('regKey') : $t('regKeyOptional')"
+                      type="text" autocomplete="off"/>
+          </template>
           <div v-show="verifyShow"
                class="register-turnstile"
                :data-sitekey="settingStore.settings.siteKey"
@@ -131,11 +139,19 @@
           >{{ $t('regBtn') }}
           </el-button>
         </div>
+        <el-alert
+            v-if="!online"
+            class="offline-alert"
+            type="warning"
+            :title="$t('networkErrorMsg')"
+            show-icon
+            :closable="false"
+        />
         <template v-if="settingStore.settings.register === 0">
-          <div class="switch" @click="show = 'register'" v-if="show === 'login'">{{ $t('noAccount') }}
-            <span>{{ $t('regSwitch') }}</span></div>
-          <div class="switch" @click="show = 'login'" v-else>{{ $t('hasAccount') }} <span>{{ $t('loginSwitch') }}</span>
-          </div>
+          <button type="button" class="switch" @click="show = 'register'" v-if="show === 'login'">{{ $t('noAccount') }}
+            <span>{{ $t('regSwitch') }}</span></button>
+          <button type="button" class="switch" @click="show = 'login'" v-else>{{ $t('hasAccount') }} <span>{{ $t('loginSwitch') }}</span>
+          </button>
         </template>
       </div>
     </div>
@@ -194,6 +210,9 @@ const oauthProcessing = ref(false)
 let processedOAuthState = null
 const passkeySupported = ref(false)
 const passkeyLoading = ref(false)
+const online = ref(navigator.onLine)
+window.addEventListener('online', () => { online.value = true })
+window.addEventListener('offline', () => { online.value = false })
 
 if (window.PublicKeyCredential) {
   passkeySupported.value = true
@@ -354,7 +373,16 @@ const openSelect = () => {
 
 const submit = () => {
 
-  if (oauthProcessing.value) {
+  if (loginLoading.value || oauthProcessing.value) {
+    return
+  }
+
+  if (!online.value) {
+    ElMessage({
+      message: t('networkErrorMsg'),
+      type: 'error',
+      plain: true,
+    })
     return
   }
 
@@ -397,6 +425,19 @@ const submit = () => {
 
 
 function submitRegister() {
+
+  if (registerLoading.value) {
+    return
+  }
+
+  if (!online.value) {
+    ElMessage({
+      message: t('networkErrorMsg'),
+      type: 'error',
+      plain: true,
+    })
+    return
+  }
 
   if (!registerForm.email) {
     ElMessage({
@@ -552,8 +593,12 @@ function submitRegister() {
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow-y: auto;
   @media (max-width: 767px) {
     width: 100%;
+  }
+  @media (max-height: 640px) {
+    align-items: flex-start;
   }
 }
 
@@ -585,6 +630,13 @@ function submitRegister() {
     margin-left: 18px;
     box-shadow: var(--md-sys-elevation-3);
   }
+  @media (max-height: 640px) {
+    height: fit-content;
+    min-height: fit-content;
+    margin-top: 16px;
+    margin-bottom: 16px;
+    justify-content: flex-start;
+  }
 
   .btn {
     height: 40px;
@@ -592,6 +644,13 @@ function submitRegister() {
     border-radius: var(--md-sys-shape-corner-full);
     font: var(--md-sys-typescale-label-large);
     margin-top: 4px;
+  }
+
+  .btn:focus-visible,
+  .oauth-btn:focus-visible,
+  .passkey-btn:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
   }
 
   .form-desc {
@@ -608,14 +667,25 @@ function submitRegister() {
   }
 
   .switch {
+    display: block;
+    width: 100%;
     margin-top: 24px;
+    padding: 4px 0;
+    border: none;
+    background: transparent;
     text-align: center;
     font: var(--md-sys-typescale-body-medium);
     color: var(--md-sys-color-on-surface-variant);
+    cursor: pointer;
+
+    &:focus-visible {
+      outline: 2px solid var(--md-sys-color-primary);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
 
     span {
       color: var(--md-sys-color-primary);
-      cursor: pointer;
       font-weight: 500;
     }
   }
@@ -691,14 +761,59 @@ function submitRegister() {
     font: var(--md-sys-typescale-label-large);
   }
 
+  .field-label {
+    display: block;
+    margin-bottom: 6px;
+    color: var(--md-sys-color-on-surface);
+    font: var(--md-sys-typescale-label-large);
+    font-weight: 500;
+  }
+
+  .offline-alert {
+    margin-top: 16px;
+    border-radius: var(--md-sys-shape-corner-medium);
+  }
+
+  .suffix-trigger {
+    display: flex;
+    align-items: center;
+    border: none;
+    background: transparent;
+    padding: 0;
+    margin: 0;
+    color: var(--el-text-color-primary);
+    font: inherit;
+    cursor: pointer;
+
+    &:focus-visible {
+      outline: 2px solid var(--md-sys-color-primary);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+  }
+
+  .suffix-text {
+    display: flex;
+    align-items: center;
+  }
+
   :deep(.el-input__wrapper) {
     border-radius: var(--md-sys-shape-corner-extra-small);
-    background: transparent;
+    background: var(--md-sys-color-surface-container-lowest, var(--el-bg-color)) !important;
+    box-shadow: 0 0 0 1px var(--md-sys-color-outline) inset;
+  }
+
+  :deep(.el-input__wrapper.is-focus) {
+    box-shadow: 0 0 0 2px var(--md-sys-color-primary) inset;
+  }
+
+  :deep(.el-input__inner::placeholder) {
+    color: var(--md-sys-color-on-surface-variant);
+    opacity: 1;
   }
 
   .email-input :deep(.el-input__wrapper) {
     border-radius: var(--md-sys-shape-corner-extra-small) 0 0 var(--md-sys-shape-corner-extra-small);
-    background: transparent;
   }
 
   .el-input {
@@ -766,6 +881,12 @@ function submitRegister() {
 #background-wrap {
   height: 100%;
   z-index: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cloud {
+    animation: none !important;
+  }
 }
 
 @keyframes animateCloud {
