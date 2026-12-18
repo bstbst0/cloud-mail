@@ -198,6 +198,16 @@ const appService = {
   if(!row) throw new BizError('Send operation not found',404);
   return {operationId:id,status:row.status==='pending'&&row.created_at<now()-300?'uncertain':row.status,messageId:row.message_id||null};
  },
+ async releaseSend(c,userId,id) {
+  const operationId = operation(id);
+  await rate(c,`release-send:${userId}`,30,3600);
+  // Race the original POST on the same unique key. A delayed send can never
+  // match this non-SHA256 fingerprint or reopen the retired operation.
+  await c.env.db.prepare(`INSERT OR IGNORE INTO app_send_operation
+   (user_id,operation_id,fingerprint,status,created_at) VALUES (?,?,'released','failed',?)`)
+   .bind(userId,operationId,now()).run();
+  return this.sendStatus(c,userId,operationId);
+ },
  async send(c,userId,p) {
   await rate(c,`send:${userId}`,30,3600);
   await permission(c,userId,'email:send');

@@ -422,22 +422,43 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
             }
         }
     }
-    fun checkSendStatus() {
-        if (_state.value.sending) return
-        val draft = _state.value.composer ?: return
+    fun checkSendStatus() = recoverSend(SendRecovery.Check)
+    fun retryMissingSend() = recoverSend(SendRecovery.Retry)
+    fun releaseMissingSend() = recoverSend(SendRecovery.Release)
+
+    private enum class SendRecovery { Check, Retry, Release }
+
+    private fun recoverSend(action: SendRecovery) {
+        val state = _state.value
+        val draft = state.composer ?: return
         val id = draft.operationId ?: return
+        if (state.sending || (action != SendRecovery.Check && draft.sendStatus != "missing")) return
+        if (action == SendRecovery.Retry) persistDraft(draft.copy(sendStatus = "pending"), sending = true)
         _state.update { it.copy(sending = true, error = null) }
         sessionScope.launch {
             try {
-                val result = repository.sendStatus(id)
+                val result = when (action) {
+                    SendRecovery.Check -> repository.sendStatus(id)
+                    SendRecovery.Retry -> repository.send(draft)
+                    SendRecovery.Release -> repository.releaseSend(id)
+                }
                 currentCoroutineContext().ensureActive()
                 handleSendResult(draft, result)
             } catch (error: Throwable) {
                 currentCoroutineContext().ensureActive()
-                if (isCurrentSend(draft)) {
-                    _state.update { it.copy(sending = false) }
-                    report(error, preserveBusy = true)
-                } else if (error is MailException && error.code == 401) report(error)
+                if (!isCurrentSend(draft)) {
+                    if (error is MailException && error.code == 401) report(error)
+                    return@launch
+                }
+                // A missing lookup can race an in-flight POST. Keep the ID and
+                // content locked until the server confirms a terminal result.
+                if (action == SendRecovery.Check && error is MailException && error.code == 404) {
+                    persistDraft(draft.copy(sendStatus = "missing"))
+                    _state.update { it.copy(offline = false) }
+                    return@launch
+                }
+                persistDraft(draft.copy(sendStatus = "uncertain"))
+                report(error, preserveBusy = true)
             }
         }
     }
@@ -457,6 +478,10 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         if (result.operationId != draft.operationId) {
             throw MailException(502, "The delivery response belongs to another operation. Check delivery again.", transient = false)
         }
+        if (result.status !in listOf("sent", "failed", "pending", "uncertain")) {
+            throw MailException(502, "Unknown delivery status. Check delivery again.", transient = false)
+        }
+        _state.update { it.copy(offline = false) }
         if (result.status == "sent") {
             store.deleteDraft(draft.id)
             _state.update { state -> state.copy(composer = null, sending = false, sendStatus = "sent",
@@ -465,7 +490,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         } else {
             persistDraft(draft.copy(sendStatus = result.status,
                 operationId = if (result.status == "failed") null else draft.operationId))
-            _state.update { it.copy(error = "Send status: ${result.status}. Check status before creating another message.") }
+            _state.update { it.copy(error = null) }
         }
     }
     fun addAttachment() {

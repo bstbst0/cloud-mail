@@ -94,6 +94,11 @@ class WorkerHttpIntegrationTest {
             assertEquals("sent", sent.status)
             assertEquals(sent, firstApi.send(request))
             assertEquals("sent", firstApi.sendStatus(request.operationId).status)
+            assertEquals(sent, secondApi.releaseSend(request.operationId))
+            val interrupted = request.copy(operationId = UUID.randomUUID().toString())
+            assertEquals(404, assertFailsWith<MailException> { firstApi.sendStatus(interrupted.operationId) }.code)
+            assertEquals("failed", firstApi.releaseSend(interrupted.operationId).status)
+            assertEquals(409, assertFailsWith<MailException> { firstApi.send(interrupted) }.code)
             val recipientStore = MailStore(TestPlatform(client)).apply { owner = "recipient" }
             val recipientRepository = MailRepository(recipientStore) { recipientApi }
             recipientRepository.sync()

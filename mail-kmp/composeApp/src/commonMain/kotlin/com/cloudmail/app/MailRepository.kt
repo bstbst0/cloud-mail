@@ -123,5 +123,6 @@ class MailRepository(val store: MailStore, private val sessionIsValid: () -> Boo
         return api().send(SendRequest(draft.operationId, draft.accountId, addresses(draft.to), addresses(draft.cc), addresses(draft.bcc), draft.subject, draft.text, draft.html, draft.replyToId, draft.attachments))
     }
     suspend fun sendStatus(operationId: String) = api().sendStatus(operationId)
+    suspend fun releaseSend(operationId: String) = api().releaseSend(operationId)
     suspend fun attachment(id: Long, progress: (Float?) -> Unit = {}) = api().attachment(id, progress)
 }

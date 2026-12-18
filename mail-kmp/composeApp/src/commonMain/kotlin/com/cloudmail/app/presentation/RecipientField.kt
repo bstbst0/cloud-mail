@@ -100,10 +100,10 @@ internal fun RecipientField(
                 // Anchor for placement only. The default menu keyboard handler steals
                 // focus on arrow key-up, preventing further editing in the field.
                 .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryEditable, enabled = false),
-            enabled = enabled,
+            readOnly = !enabled,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, autoCorrectEnabled = false),
             label = { Text(label) },
-            supportingText = supportingText?.let { { Text(it) } },
+            supportingText = supportingText?.takeIf { enabled }?.let { { Text(it) } },
             trailingIcon = trailingIcon,
         )
         if (expanded) {
