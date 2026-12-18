@@ -13,38 +13,20 @@
         <span class="form-title">{{ settingStore.settings.title }}</span>
         <span class="form-desc" v-if="show === 'login'">{{ $t('loginTitle') }}</span>
         <span class="form-desc" v-else>{{ $t('regTitle') }}</span>
-        <div v-show="show === 'login'">
+        <form v-show="show === 'login'" method="post" @submit.prevent="submit">
           <label class="field-label" for="login-email">{{ $t('emailAccount') }}</label>
           <el-input id="login-email" :class="settingStore.settings.loginDomain === 0 ? 'email-input' : ''" v-model="form.email"
                     type="text" :placeholder="$t('emailAccount')" autocomplete="username" name="username">
             <template #append v-if="settingStore.settings.loginDomain === 0">
-              <button type="button" class="suffix-trigger" :aria-label="$t('select')" @click.stop="openSelect">
-                <el-select
-                    v-if="show === 'login'"
-                    ref="mySelect"
-                    v-model="suffix"
-                    :placeholder="$t('select')"
-                    class="select"
-                    tabindex="-1"
-                >
-                  <el-option
-                      v-for="item in domainList"
-                      :key="item"
-                      :label="item"
-                      :value="item"
-                  />
-                </el-select>
-                <span class="suffix-text">
-                  <span>{{ suffix }}</span>
-                  <Icon class="setting-icon" icon="mingcute:down-small-fill" width="20" height="20"/>
-                </span>
-              </button>
+              <select v-model="suffix" class="domain-select" :aria-label="$t('domain')">
+                <option v-for="item in domainList" :key="item" :value="item">{{ item }}</option>
+              </select>
             </template>
           </el-input>
           <label class="field-label" for="login-password">{{ $t('password') }}</label>
           <el-input id="login-password" v-model="form.password" :placeholder="$t('password')" type="password" autocomplete="current-password" name="password">
           </el-input>
-          <el-button class="btn" type="primary" @click="submit" :loading="loginLoading" :disabled="oauthProcessing"
+          <el-button class="btn" type="primary" native-type="submit" :loading="loginLoading" :disabled="authBusy || !online"
           >{{ $t('loginBtn') }}
           </el-button>
           <div v-if="oauthProviders.length" class="oauth-container">
@@ -57,7 +39,7 @@
                 class="oauth-btn"
                 type="default"
                 :loading="oauthLoadingProvider === provider.provider"
-                :disabled="oauthProcessing"
+                :disabled="authBusy || !online"
                 @click="startOAuth(provider.provider)"
             >
               <Icon :icon="providerIcon(provider.provider)" width="20" height="20" class="oauth-icon"/>
@@ -72,10 +54,10 @@
                 class="passkey-btn"
                 type="default"
                 :loading="passkeyLoading"
-                :disabled="oauthProcessing"
+                :disabled="authBusy || !online"
                 @click="passkeyLogin"
             >
-              <Icon icon="mdi:key-variant" width="20" height="20" class="oauth-icon"/>
+              <Icon icon="fluent:lock-closed-16-regular" width="20" height="20" class="oauth-icon"/>
               <span>{{ $t('passkeyLoginBtn') }}</span>
             </el-button>
           </div>
@@ -86,33 +68,15 @@
               :title="$t('oauthProcessing')"
               show-icon
           />
-        </div>
-        <div v-show="show !== 'login'">
+        </form>
+        <form v-show="show !== 'login'" method="post" @submit.prevent="submitRegister">
           <label class="field-label" for="register-email">{{ $t('emailAccount') }}</label>
-          <el-input id="register-email" class="email-input" v-model="registerForm.email" type="text" :placeholder="$t('emailAccount')"
+          <el-input id="register-email" :class="{ 'email-input': domainList.length }" v-model="registerForm.email" type="text" :placeholder="$t('emailAccount')"
                     autocomplete="username" name="username">
-            <template #append>
-              <div @click.stop="openSelect">
-                <el-select
-                    v-if="show !== 'login'"
-                    ref="mySelect"
-                    v-model="suffix"
-                    :placeholder="$t('select')"
-                    class="select"
-                    tabindex="-1"
-                >
-                  <el-option
-                      v-for="item in domainList"
-                      :key="item"
-                      :label="item"
-                      :value="item"
-                  />
-                </el-select>
-                <div>
-                  <span>{{ suffix }}</span>
-                  <Icon class="setting-icon" icon="mingcute:down-small-fill" width="20" height="20"/>
-                </div>
-              </div>
+            <template #append v-if="domainList.length">
+              <select v-model="suffix" class="domain-select" :aria-label="$t('domain')">
+                <option v-for="item in domainList" :key="item" :value="item">{{ item }}</option>
+              </select>
             </template>
           </el-input>
           <label class="field-label" for="register-password">{{ $t('password') }}</label>
@@ -135,10 +99,10 @@
           >
             <span style="font-size: 12px;color: #F56C6C" v-if="botJsError">{{ $t('verifyModuleFailed') }}</span>
           </div>
-          <el-button class="btn" type="primary" @click="submitRegister" :loading="registerLoading"
-          >{{ $t('regBtn') }}
+          <el-button class="btn" type="primary" native-type="submit" :loading="registerLoading" :disabled="authBusy || !online">
+            {{ $t('regBtn') }}
           </el-button>
-        </div>
+        </form>
         <el-alert
             v-if="!online"
             class="offline-alert"
@@ -148,9 +112,9 @@
             :closable="false"
         />
         <template v-if="settingStore.settings.register === 0">
-          <button type="button" class="switch" @click="show = 'register'" v-if="show === 'login'">{{ $t('noAccount') }}
-            <span>{{ $t('regSwitch') }}</span></button>
-          <button type="button" class="switch" @click="show = 'login'" v-else>{{ $t('hasAccount') }} <span>{{ $t('loginSwitch') }}</span>
+          <button type="button" class="switch" :disabled="authBusy" @click="show = show === 'login' ? 'register' : 'login'">
+            {{ show === 'login' ? $t('noAccount') : $t('hasAccount') }}
+            <span>{{ show === 'login' ? $t('regSwitch') : $t('loginSwitch') }}</span>
           </button>
         </template>
       </div>
@@ -160,7 +124,7 @@
 
 <script setup>
 import router from "@/router";
-import {computed, nextTick, reactive, ref, onMounted, watch} from "vue";
+import {computed, nextTick, reactive, ref, onMounted, onUnmounted, watch} from "vue";
 import {login, register, oauthAuthorize} from "@/request/login.js";
 import {passkeyLoginOptions, passkeyLoginVerify} from "@/request/passkey.js";
 import {isEmail} from "@/utils/verify-utils.js";
@@ -188,8 +152,6 @@ const form = reactive({
   password: '',
 
 });
-const mySelect = ref()
-const suffix = ref('')
 const registerForm = reactive({
   email: '',
   password: '',
@@ -198,7 +160,7 @@ const registerForm = reactive({
 })
 const domainList = settingStore.domainList;
 const registerLoading = ref(false)
-suffix.value = domainList[0]
+const suffix = ref(domainList[0] ?? '')
 const verifyShow = ref(false)
 let verifyToken = ''
 let turnstileId = null
@@ -211,8 +173,13 @@ let processedOAuthState = null
 const passkeySupported = ref(false)
 const passkeyLoading = ref(false)
 const online = ref(navigator.onLine)
-window.addEventListener('online', () => { online.value = true })
-window.addEventListener('offline', () => { online.value = false })
+const authBusy = computed(() => loginLoading.value || registerLoading.value ||
+    passkeyLoading.value || !!oauthLoadingProvider.value || oauthProcessing.value)
+const updateOnline = () => { online.value = navigator.onLine }
+onUnmounted(() => {
+  window.removeEventListener('online', updateOnline)
+  window.removeEventListener('offline', updateOnline)
+})
 
 if (window.PublicKeyCredential) {
   passkeySupported.value = true
@@ -220,13 +187,13 @@ if (window.PublicKeyCredential) {
 
 const providerIcon = (provider) => {
   if (provider === 'github') {
-    return 'mdi:github';
+    return 'codicon:github-inverted';
   }
-  return 'carbon:user-avatar';
+  return 'iconoir:user';
 }
 
 const startOAuth = async (provider) => {
-  if (oauthLoadingProvider.value || oauthProcessing.value) {
+  if (authBusy.value || !online.value) {
     return
   }
   oauthLoadingProvider.value = provider
@@ -279,11 +246,13 @@ const handleOAuthCallback = () => {
 }
 
 onMounted(() => {
+  window.addEventListener('online', updateOnline)
+  window.addEventListener('offline', updateOnline)
   handleOAuthCallback()
 })
 
 const passkeyLogin = async () => {
-  if (passkeyLoading.value || oauthProcessing.value) return
+  if (authBusy.value || !online.value) return
   passkeyLoading.value = true
   try {
     const options = await passkeyLoginOptions()
@@ -367,24 +336,8 @@ const background = computed(() => {
 })
 
 
-const openSelect = () => {
-  mySelect.value.toggleMenu()
-}
-
-const submit = () => {
-
-  if (loginLoading.value || oauthProcessing.value) {
-    return
-  }
-
-  if (!online.value) {
-    ElMessage({
-      message: t('networkErrorMsg'),
-      type: 'error',
-      plain: true,
-    })
-    return
-  }
+const submit = async () => {
+  if (authBusy.value || !online.value) return
 
   if (!form.email) {
     ElMessage({
@@ -395,7 +348,7 @@ const submit = () => {
     return
   }
 
-  let email = form.email + (settingStore.settings.loginDomain === 0 ? suffix.value : '');
+  const email = form.email.trim() + (settingStore.settings.loginDomain === 0 ? suffix.value : '');
 
   if (!isEmail(email)) {
     ElMessage({
@@ -416,29 +369,20 @@ const submit = () => {
   }
 
   loginLoading.value = true
-  login(email, form.password).then(async data => {
+  try {
+    const data = await login(email, form.password)
     await completeLogin(data.token)
-  }).finally(() => {
+  } catch {
+    // The shared HTTP interceptor displays the localized error.
+  } finally {
     loginLoading.value = false
-  })
+  }
 }
 
 
 function submitRegister() {
 
-  if (registerLoading.value) {
-    return
-  }
-
-  if (!online.value) {
-    ElMessage({
-      message: t('networkErrorMsg'),
-      type: 'error',
-      plain: true,
-    })
-    return
-  }
-
+  if (authBusy.value || !online.value) return
   if (!registerForm.email) {
     ElMessage({
       message: t('emptyEmailMsg'),
@@ -591,7 +535,7 @@ function submitRegister() {
   height: 100%;
   z-index: 10;
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
   overflow-y: auto;
   @media (max-width: 767px) {
@@ -613,6 +557,9 @@ function submitRegister() {
   justify-content: center;
   width: 450px;
   height: 100%;
+  min-height: min-content;
+  min-width: 0;
+  overflow-wrap: anywhere;
   border-left: none;
   box-shadow: var(--md-sys-elevation-2);
   @media (max-width: 1024px) {
@@ -774,27 +721,20 @@ function submitRegister() {
     border-radius: var(--md-sys-shape-corner-medium);
   }
 
-  .suffix-trigger {
-    display: flex;
-    align-items: center;
+  .domain-select {
+    max-width: min(35vw, 170px);
+    min-height: 44px;
     border: none;
-    background: transparent;
-    padding: 0;
-    margin: 0;
     color: var(--el-text-color-primary);
+    background: var(--el-bg-color);
+    text-overflow: ellipsis;
     font: inherit;
     cursor: pointer;
 
     &:focus-visible {
       outline: 2px solid var(--md-sys-color-primary);
-      outline-offset: 2px;
       border-radius: 4px;
     }
-  }
-
-  .suffix-text {
-    display: flex;
-    align-items: center;
   }
 
   :deep(.el-input__wrapper) {
@@ -827,15 +767,6 @@ function submitRegister() {
   }
 }
 
-:deep(.el-select-dropdown__item) {
-  padding: 0 10px;
-}
-
-.setting-icon {
-  position: relative;
-  top: 6px;
-}
-
 :deep(.el-input-group__append) {
   padding: 0 !important;
   padding-left: 8px !important;
@@ -848,13 +779,6 @@ function submitRegister() {
   margin-bottom: 18px;
 }
 
-.select {
-  position: absolute;
-  right: 30px;
-  width: 100px;
-  opacity: 0;
-  pointer-events: none;
-}
 
 .custom-style {
   margin-bottom: 10px;

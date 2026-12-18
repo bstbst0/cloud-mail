@@ -81,6 +81,63 @@ const button = (page, name) => page.getByRole('button', { name, exact: true });
 const consent = page => page.getByRole('button', { name: /Load remote images/ });
 const frame = page => page.frameLocator('iframe.content-html');
 
+test('login and registration provide keyboard domain selection and usable labels on short screens', async t => {
+  const page = await fixture(t, '/login');
+  await page.setViewportSize({ width: 360, height: 500 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(await page.locator('.cloud').first().evaluate(el => getComputedStyle(el).animationName), 'none');
+  const email = page.getByLabel('Email', { exact: true }).filter({ visible: true });
+  await email.focus();
+  await page.keyboard.press('Tab');
+  const domain = page.getByRole('combobox', { name: 'Domain' });
+  assert.equal(await domain.evaluate(el => document.activeElement === el), true);
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await domain.inputValue(), '@mail.example');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.autocomplete), 'current-password');
+  await page.locator('button.switch').click();
+  assert.equal(await domain.inputValue(), '@mail.example');
+  assert.equal(await page.getByLabel('Confirm password', { exact: true }).getAttribute('autocomplete'), 'new-password');
+  await page.getByLabel('Invite Code', { exact: true }).focus();
+  const switchForm = page.locator('button.switch');
+  await switchForm.scrollIntoViewIfNeeded();
+  const box = await switchForm.boundingBox();
+  assert.ok(box.y >= 0 && box.y + box.height <= 501);
+  assert.ok(await page.locator('.form-wrapper').evaluate(el => el.scrollWidth <= el.clientWidth));
+});
+
+test('login submits once on Enter and recovers from network changes and rejection', async t => {
+  const page = await fixture(t, '/login');
+  const context = page.context();
+  const signIn = button(page, 'Sign in');
+  await context.setOffline(true);
+  await page.locator('.offline-alert').waitFor();
+  assert.ok(await signIn.isDisabled());
+  await context.setOffline(false);
+  await page.locator('.offline-alert').waitFor({ state: 'hidden' });
+  const requests = [];
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/login', async route => {
+    requests.push(route.request().postDataJSON().email);
+    await held;
+    await route.fulfill({ json: { code: 400, message: 'Fixture declined' } });
+  });
+  await page.locator('#login-email').fill('reader');
+  await page.getByRole('combobox', { name: 'Domain' }).selectOption('@mail.example');
+  await page.locator('#login-password').fill('fixture');
+  const started = page.waitForRequest('**/api/login');
+  await page.keyboard.press('Enter');
+  await started;
+  await page.keyboard.press('Enter');
+  await page.locator('#login-password').evaluate(el => el.form.requestSubmit());
+  assert.ok(await signIn.isDisabled());
+  release();
+  await page.getByText('Fixture declined').waitFor();
+  assert.deepEqual(requests, ['reader@mail.example']);
+  assert.ok(await signIn.isEnabled());
+});
+
 test('only renderable HTTPS images offer consent, separately for each message', async t => {
   const page = await fixture(t);
   const requests = [];

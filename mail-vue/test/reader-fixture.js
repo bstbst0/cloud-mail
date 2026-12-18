@@ -1,7 +1,7 @@
 import { createApp } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
-import { routerKey } from 'vue-router';
-import ElementPlus from 'element-plus';
+import { routerKey, routeLocationKey } from 'vue-router';
+import ElementPlus, { ElMessage } from 'element-plus';
 import 'element-plus/dist/index.css';
 import '@/style.css';
 import '@/icons/index.js';
@@ -46,9 +46,20 @@ if (compose) {
     },
   };
 }
-const view = compose ? await import('@/layout/write/index.vue') : await import('@/views/content/index.vue');
+const login = location.pathname === '/login';
+if (login) {
+  localStorage.removeItem('token');
+  window.ElMessage = ElMessage;
+  setting.applyWebsiteConfig({
+    register: 0, loginDomain: 0, domainList: ['@example.com', '@mail.example'], regKey: 0,
+    oauthProviders: [{ provider: 'github', name: 'Sign in with GitHub' }],
+  });
+}
+const view = login ? await import('@/views/login/index.vue') :
+  compose ? await import('@/layout/write/index.vue') : await import('@/views/content/index.vue');
 const app = createApp(view.default);
 app.use(pinia).use(i18n).use(ElementPlus).directive('perm', perm);
 app.provide(routerKey, { back() {} });
+app.provide(routeLocationKey, { query: {} });
 const component = app.mount('#app');
 if (compose) component.openDraft({ subject: 'Draft', receiveEmail: [], attachments: [] });
