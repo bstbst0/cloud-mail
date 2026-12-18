@@ -144,11 +144,20 @@ class UiSmokeTest {
                     Message(it.toLong(), 1, "sender@example.com", "Sender", "Letter $it", "A short message")
                 }
             )
-            val state = mutableStateOf(mailbox(100))
+            val state = mutableStateOf(mailbox(10))
             setContent {
                 DisposableEffect(vm) { onDispose { vm.dispose() } }
                 MailWorkspace(state.value, vm)
             }
+            val ninth = onNodeWithText("Letter 9").assertIsDisplayed()
+            val initialTop = ninth.fetchSemanticsNode().positionInRoot.y
+            runOnIdle { state.value = mailbox(100) }
+            waitForIdle()
+            ninth.assertIsDisplayed()
+            assertEquals(initialTop, ninth.fetchSemanticsNode().positionInRoot.y)
+            onNodeWithContentDescription("Jump to newest message").assertIsDisplayed().performClick()
+            onNodeWithText("Letter 100").assertIsDisplayed()
+            onNodeWithContentDescription("Jump to newest message").assertDoesNotExist()
             onNode(hasScrollToIndexAction()).performScrollToIndex(38)
             val row = onNodeWithText("Letter 61").assertIsDisplayed()
             val top = row.fetchSemanticsNode().positionInRoot.y

@@ -187,6 +187,9 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                     },
                     navigationIcon = { IconButton(onClick = { if (!split && state.selected != null) vm.select(null) else scope.launch { drawer.open() } }) { Icon(if (!split && state.selected != null) Icons.AutoMirrored.Filled.ArrowBack else Icons.Default.Menu, if (!split && state.selected != null) "Back to messages" else "Open navigation") } },
                     actions = {
+                        if (!settings && !showDrafts && !showSearch && (split || state.selected == null)) {
+                            JumpToNewest(mailboxList)
+                        }
                         if (!showSearch) IconButton(onClick = ::openSearch) { Icon(Icons.Default.Search, "Search all mail") }
                         IconButton(onClick = vm::refresh, enabled = !state.loading) { Icon(Icons.Default.Refresh, "Refresh messages") }
                     },
@@ -218,7 +221,7 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                             showDrafts -> DraftList(state, vm)
                             split -> Row(Modifier.weight(1f)) {
                                 Column(Modifier.width(listWidth).fillMaxHeight()) {
-                                    if (expanded) ListHeader(state, vm, onSearch = if (!showSearch) ::openSearch else null)
+                                    if (expanded) ListHeader(state, vm, mailboxList, onSearch = if (!showSearch) ::openSearch else null)
                                     MessageList(state, vm, mailboxList, ::confirmDelete)
                                 }
                                 VerticalDivider()
@@ -314,14 +317,26 @@ private fun messageCount(state: AppState): String {
 }
 
 @Composable
-private fun ListHeader(state: AppState, vm: MailViewModel, onSearch: (() -> Unit)?) {
+private fun JumpToNewest(list: LazyListState) {
+    if (list.canScrollBackward) {
+        IconButton(onClick = { list.requestScrollToItem(0) }) {
+            Icon(Icons.Default.VerticalAlignTop, "Jump to newest message")
+        }
+    }
+}
+
+@Composable
+private fun ListHeader(state: AppState, vm: MailViewModel, list: LazyListState, onSearch: (() -> Unit)?) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(if (state.search != null) "Search results" else folderTitle(state.folder),
                 style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             Text(messageCount(state), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        onSearch?.let { IconButton(onClick = it) { Icon(Icons.Default.Search, "Search all mail") } }
+        onSearch?.let {
+            JumpToNewest(list)
+            IconButton(onClick = it) { Icon(Icons.Default.Search, "Search all mail") }
+        }
         IconButton(onClick = vm::refresh, enabled = !state.loading) { Icon(Icons.Default.Refresh, "Sync now") }
     }
 }
@@ -335,13 +350,10 @@ private fun MessageList(state: AppState, vm: MailViewModel, list: LazyListState,
         if (layout.totalItemsCount in 1 until state.messages.size && state.search == null) {
             val first = list.firstVisibleItemIndex
             val offset = list.firstVisibleItemScrollOffset
-            if (first == 0 && offset == 0) {
-                list.requestScrollToItem(0)
-            } else {
-                val anchor = layout.visibleItemsInfo.firstOrNull { it.index == first }?.key
-                val next = state.messages.indexOfFirst { it.id == anchor }
-                if (next >= 0 && next != first) list.requestScrollToItem(next, offset)
-            }
+            // Even the first row may be the target of a tap when a batch arrives.
+            val anchor = layout.visibleItemsInfo.firstOrNull { it.index == first }?.key
+            val next = state.messages.indexOfFirst { it.id == anchor }
+            if (next >= 0 && next != first) list.requestScrollToItem(next, offset)
         }
     }
     if (state.messages.isEmpty() && state.nextSearchPage == null) {
