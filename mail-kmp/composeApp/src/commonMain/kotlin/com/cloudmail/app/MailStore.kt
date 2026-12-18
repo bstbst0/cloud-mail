@@ -16,10 +16,13 @@ class MailStore(private val platform: PlatformServices) {
     private inline fun <reified T> put(kind: String, id: String, data: T) { db.cacheQueries.upsert(owner, kind, id, platform.encrypt(MailJson.encodeToString(data).encodeToByteArray())) }
     fun messages() = all<Message>("message")
     /** Decode one row at a time; list UI never retains every full HTML body. */
-    fun summaries(): List<Message> = db.cacheQueries.entries(owner, "message") { _, payload ->
-        val message = MailJson.decodeFromString<Message>(platform.decrypt(payload).decodeToString())
-        message.copy(text = message.text.take(512), html = "", inlineAttachments = emptyList(), cachedHtmlSource = "")
-    }.executeAsList()
+    fun summaries(search: MailSearch? = null): List<Message> = buildList {
+        db.cacheQueries.entries(owner, "message") { _, payload ->
+            val message = MailJson.decodeFromString<Message>(platform.decrypt(payload).decodeToString())
+            if (search == null || search.matches(message)) add(message.summary())
+            Unit
+        }.executeAsList()
+    }
     fun message(id: Long): Message? = db.cacheQueries.entry(owner, "message", id.toString()).executeAsOneOrNull()?.let {
         MailJson.decodeFromString<Message>(platform.decrypt(it).decodeToString())
     }
@@ -78,6 +81,8 @@ class MailStore(private val platform: PlatformServices) {
     fun clear() = clearOwner(owner)
     fun clearOwner(owner: String) = db.cacheQueries.clearOwner(owner)
 }
+internal fun Message.summary() = copy(text = text.take(512), html = "", inlineAttachments = emptyList(), cachedHtmlSource = "")
+
 fun applyAction(message: Message, action: PendingAction): Message = when(action.kind) {
     "read" -> message.copy(read = action.value)
     "star" -> message.copy(starred = action.value)

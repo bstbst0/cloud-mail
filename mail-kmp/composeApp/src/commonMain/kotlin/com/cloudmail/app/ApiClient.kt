@@ -13,7 +13,7 @@ val MailJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 class MailException(val code: Int, message: String) : Exception(message)
 @Serializable private data class Envelope<T>(val code: Int, val message: String = "", val data: T? = null)
 @Serializable private data class LoginRequest(val email: String, val password: String)
-@Serializable private data class MessagePage(val messages: List<Message>, val next: String? = null)
+@Serializable data class MessagePage(val messages: List<Message>, val next: String? = null)
 
 class ApiClient(val client: HttpClient, private val server: String, private val token: () -> String?) {
     companion object {
@@ -54,11 +54,37 @@ class ApiClient(val client: HttpClient, private val server: String, private val 
     suspend fun action(action: PendingAction) = request<ActionResult>(HttpMethod.Post, "actions", MailJson.encodeToString(action))
     suspend fun send(request: SendRequest) = request<SendResult>(HttpMethod.Post, "send", MailJson.encodeToString(request))
     suspend fun sendStatus(id: String) = request<SendResult>(HttpMethod.Get, "send/${id.encodeURLPathPart()}")
+    suspend fun searchPage(filters: MailSearch, cursor: String? = null): MessagePage {
+        val parameters = parameters {
+            append("q", filters.phrase)
+            filters.read?.let { append("read", it.toString()) }
+            filters.hasAttachment?.let { append("hasAttachment", it.toString()) }
+            filters.after?.let { append("after", it) }
+            filters.before?.let { append("before", it) }
+            filters.folder?.let { append("folder", if (it == "star") "starred" else it) }
+            filters.accountId?.let { append("accountId", it.toString()) }
+            filters.from?.let { append("from", it) }
+            filters.to?.let { append("to", it) }
+            filters.cc?.let { append("cc", it) }
+            filters.bcc?.let { append("bcc", it) }
+            filters.subject?.let { append("subject", it) }
+            filters.starred?.let { append("starred", it.toString()) }
+            cursor?.let { append("next", it) }
+        }
+        val page = request<MessagePage>(HttpMethod.Get, "messages?${parameters.formUrlEncode()}")
+        page.next?.let { next ->
+            val id = next.toLongOrNull()
+            if (id == null || id <= 0 || (cursor != null && id >= cursor.toLong())) {
+                throw MailException(502, "Search did not advance. Please try again.")
+            }
+        }
+        return page
+    }
     suspend fun search(query: String, read: Boolean? = null, hasAttachment: Boolean? = null, after: String? = null, before: String? = null, folder: String? = null, accountId: Long? = null): List<Message> {
-        val filters = listOfNotNull(read?.let { "read=$it" }, hasAttachment?.let { "hasAttachment=$it" }, after?.let { "after=${it.encodeURLParameter()}" }, before?.let { "before=${it.encodeURLParameter()}" }, folder?.let { "folder=${if (it == "star") "starred" else it}" }, accountId?.let { "accountId=$it" }).joinToString("&", prefix = "&")
+        val filters = MailSearch(query, read, hasAttachment, after, before, folder, accountId)
         val found = mutableListOf<Message>(); var cursor: String? = null
         do {
-            val page = request<MessagePage>(HttpMethod.Get, "messages?q=${query.encodeURLParameter()}$filters" + (cursor?.let { "&next=${it.encodeURLParameter()}" } ?: ""))
+            val page = searchPage(filters, cursor)
             found.addAll(page.messages); cursor = page.next
         } while (cursor != null)
         return found.distinctBy { it.id }

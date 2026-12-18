@@ -107,6 +107,10 @@ class WorkerHttpIntegrationTest {
             assertEquals(1, store.messages().count { it.subject == subject && it.folder == "sent" })
             val replyMessage = store.messages().single { it.subject == "Re: $subject" && it.folder == "inbox" }
             assertTrue(firstApi.search(subject).any { it.id == replyMessage.id })
+            val results = repository.searchPage(MailSearch("", subject = subject, to = "user2@example.com",
+                folder = "sent", hasAttachment = true, accountId = 1), null)
+            assertEquals(listOf(sent.messageId), results.messages.map { it.id })
+            assertTrue(recipientApi.searchPage(MailSearch("", accountId = 1, subject = subject)).messages.isEmpty())
             repository.action(replyMessage, "delete", true, UUID.randomUUID().toString())
             repository.sync(); otherRepository.sync()
             assertTrue(otherStore.messages().first { it.id == replyMessage.id }.deleted)

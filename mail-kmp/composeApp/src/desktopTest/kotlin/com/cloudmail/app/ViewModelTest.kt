@@ -177,6 +177,53 @@ class ViewModelTest {
         assertNull(platform.secret("session"))
     }
 
+    @Test fun searchIncludesSentMailAndLoadsEachPageOnlyWhenRequested() = runTest {
+        val calls = mutableListOf<String?>()
+        val client = HttpClient(testEngine { request ->
+            val data = when {
+                request.url.encodedPath.endsWith("login") -> MailJson.encodeToString(Session("token", 1, "me@example.com", 4_000_000_000))
+                request.url.encodedPath.endsWith("sync") -> MailJson.encodeToString(SyncPage(emptyList(), listOf(Account(1, "me@example.com")), "cursor", false))
+                request.url.encodedPath.endsWith("messages") -> {
+                    val params = request.url.parameters
+                    assertNull(params["folder"])
+                    assertEquals("A&B", params["subject"])
+                    assertEquals("me+alias", params["from"])
+                    assertEquals("1", params["accountId"])
+                    calls += params["next"]
+                    val sent = Message(8, 1, subject = "A&B", fromAddress = "me+alias@example.com",
+                        folder = "sent", text = "x".repeat(1_000), html = "<p>full body</p>")
+                    val page = if (calls.size == 1) MessagePage(listOf(sent, sent.copy(id = 9, accountId = 2)), "8")
+                        else MessagePage(listOf(sent.copy(id = 7, folder = "inbox")))
+                    MailJson.encodeToString(page)
+                }
+                else -> "null"
+            }
+            respond("{\"code\":200,\"data\":$data}", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        })
+        val vm = newViewModel(TestPlatform(client))
+        vm.login("https://cloud.test", "me@example.com", "fixture")
+        runCurrent()
+        vm.setAccount(1)
+        vm.search("from:me+alias subject:A&B")
+        advanceTimeBy(301)
+        runCurrent()
+        assertEquals(1, calls.size)
+        assertEquals("8", vm.state.value.nextSearchPage)
+        val first = vm.state.value.messages.single()
+        assertEquals("sent", first.folder)
+        assertEquals(512, first.text.length)
+        assertTrue(first.html.isEmpty())
+        vm.moreSearchResults()
+        runCurrent()
+        assertEquals(listOf(null, "8"), calls)
+        assertEquals(listOf(8L, 7L), vm.state.value.messages.map { it.id })
+        assertNull(vm.state.value.nextSearchPage)
+        vm.search("after:2024-02-30")
+        assertNotNull(vm.state.value.searchProblem)
+        assertFalse(vm.state.value.searching)
+        vm.logout()
+    }
+
     @Test fun offlineSearchAppliesAllRequestedFiltersToTheCache() = runTest {
         val attachment = Attachment(1, "file.txt")
         val messages = listOf(

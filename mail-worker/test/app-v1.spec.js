@@ -197,6 +197,28 @@ describe('D1 transactional sync and offline action reconciliation', () => {
   const row=await env.db.prepare('SELECT unread FROM email WHERE email_id=11').first();
   const successful=responses.find(x=>x.code===200); expect(successful.data.message.read).toBe(row.unread===1);
  });
+ it('combines sender, To address, subject and star filters across owned mail and legacy recipients', async () => {
+  await request('/app/v1/actions', tokens[1], 'POST', action('star', true));
+  const ids = async query => (await request(`/app/v1/messages?${query}`,tokens[1])).data.messages.map(message => message.id);
+  expect(await ids('from=SENDER&subject=Sunrise&to=USER1%40example.com&q=beyond&starred=true')).toEqual([11]);
+  expect(await ids('subject=Sender')).toEqual([]);
+  expect(await ids('to=address')).toEqual([]);
+  expect(await ids('to=user2')).toEqual([]);
+  expect(await ids('starred=false')).toEqual([12]);
+  await env.db.prepare("UPDATE email SET cc=?,bcc=? WHERE email_id=12")
+   .bind('[{"address":"team@example.com"}]', '["hidden@example.com"]').run();
+  expect(await ids('cc=team')).toEqual([12]);
+  expect(await ids('bcc=hidden')).toEqual([]);
+  await env.db.prepare("UPDATE email SET type=1 WHERE email_id=12").run();
+  expect(await ids('cc=TEAM&bcc=hidden')).toEqual([12]);
+  await env.db.prepare("UPDATE email SET recipient=? WHERE email_id=12").bind('["legacy@example.com"]').run();
+  expect(await ids('to=legacy')).toEqual([12]);
+  await env.db.prepare("UPDATE email SET recipient='legacy text' WHERE email_id=12").run();
+  expect(await ids('to=legacy')).toEqual([]);
+  for (const query of ['starred=no', 'after=2025-02-29', 'from='+'a'.repeat(201), 'to='+'a'.repeat(201), 'subject='+'a'.repeat(201)]) {
+   expect((await request(`/app/v1/messages?${query}`,tokens[1])).code).toBe(400);
+  }
+ });
  it('searches complete authorized body data and applies folder, unread and attachment filters',async () => {
   const result=await request('/app/v1/messages?q=beyond&read=false',tokens[1]); expect(result.data.messages.map(x=>x.id).sort()).toEqual([11,12]);
   expect((await request('/app/v1/messages?q=Other',tokens[1])).data.messages).toEqual([]);

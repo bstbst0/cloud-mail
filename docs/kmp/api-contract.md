@@ -27,7 +27,7 @@ All properties present, non-null, arrays default empty. `inlineAttachments` meta
 | DELETE `/logout` | none | null; revokes current session |
 | GET `/accounts` | none | `List<Account>` (complete replacement) |
 | GET `/sync` | `cursor?`, `limit?` (1–50 requested; internal ceiling/default10) | `SyncPage` |
-| GET `/messages` | `q?`, `folder?` inbox/sent/starred, `accountId?`, `read?` true/false, `hasAttachment?` true/false, `after?` ISO date, `before?` ISO date, `next?`, `limit?` | `{messages,next:String?}` |
+| GET `/messages` | `q?`, `from?`, `to?`, `cc?`, `bcc?`, `subject?`, `folder?` inbox/sent/starred, `accountId?`, `read?`, `starred?`, `hasAttachment?` true/false, `after?` ISO date, `before?` ISO date, `next?`, `limit?` | `{messages,next:String?}` |
 | GET `/messages/:id` | none | `Message` |
 | POST `/actions` | `{operationId,messageId,kind,value}` | `{operationId,message:Message}` |
 | POST `/send` | see below | `{operationId,status,messageId:Long?}` |
@@ -37,6 +37,12 @@ All properties present, non-null, arrays default empty. `inlineAttachments` meta
 `operationId` is a random UUID (8–128 ASCII letters/digits/_/- accepted). Actions kind `read`, `star`, `delete`; explicit boolean value required. `delete=false` restores soft-deleted mail (Undo). Reusing ID with a different action/send payload returns 409. Actions are transactionally idempotent; replay returns current authoritative message. Non-idempotent legacy send is never auto-retried.
 
 Send JSON: `{operationId,accountId,to:[String],cc:[String],bcc:[String],subject,text,html,replyToId:Long?,attachments:[{name,mimeType,contentBase64}]}`. At least one To address; ≤50 total recipients, ≤10 attachments, ≤20 MiB aggregate decoded attachments, ≤1 MiB body, safe filenames; Worker request cap 30 MiB. HTML supplied by composer must escape plain text. Existing sender account and reply mail must belong to caller. Resend keys remain only in Worker. `status` is `sent`, `pending`, `uncertain`, or `failed`. A durable D1 operation claims the request before sending. Resend receives a user-scoped idempotency key. Repeated POST never invokes provider twice; it returns persisted status. A timed-out/interrupted pending operation is reported uncertain after five minutes. Never automatically resubmit uncertain sends with a new ID. Keep local draft until status sent. Failed/uncertain operation cannot be restarted by same ID; user must review before creating a new operation.
+
+## Search semantics
+
+Search covers all active mail in the selected address scope unless a folder is specified. Fields combine with AND. Each of `q`, `from`, `to`, `cc`, `bcc` and `subject` is a literal substring up to 200 characters. From matches the sender's address or display name. To and Cc match their respective recipient addresses. Free text and Bcc filters can only match Bcc on the sender's copy. SQLite lowercasing folds ASCII, while local Kotlin matching can also fold non-ASCII characters. Date-only endpoints include the entire UTC day. The attachment filter excludes inline images.
+
+The native UI interprets `from:`, `to:`, `cc:`, `bcc:`, `subject:"two words"`, `is:read`, `is:unread`, `is:starred`, `has:attachment`, `in:sent`, `in:inbox`, `in:starred`, `after:` and `before:`. It sends typed parameters and leaves the remaining text in `q`. Results use descending message ID, one page at a time. Repeat the filters with the returned `next` until null. Older servers can ignore new parameters, so the client also checks field predicates. Offline results cover locally synchronized messages. These filters use existing mail, account, star and attachment rows and indexes.
 
 ## Sync semantics
 

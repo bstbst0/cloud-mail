@@ -86,29 +86,36 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
     val scope = rememberCoroutineScope()
     val snackbars = remember { SnackbarHostState() }
     LaunchedEffect(state.sendStatus) { if (state.sendStatus == "sent") snackbars.showSnackbar("Message sent") }
-    val searchFocus = remember { FocusRequester() }
     val workspaceFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { workspaceFocus.requestFocus() }
     var showSearch by remember { mutableStateOf(false) }
+    LaunchedEffect(showSearch) { if (!showSearch) workspaceFocus.requestFocus() }
     var settings by remember { mutableStateOf(false) }
     var showDrafts by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<Message?>(null) }
-    var query by remember(state.query) { mutableStateOf(state.query) }
-    var unreadOnly by remember { mutableStateOf(false) }
-    var attachmentsOnly by remember { mutableStateOf(false) }
-    var dateFilter by remember { mutableStateOf(false) }
-    var after by remember { mutableStateOf("") }
-    var before by remember { mutableStateOf("") }
+    var searchInput by remember { mutableStateOf(SearchInput(state.query)) }
     var editing by remember { mutableStateOf(false) }
-    LaunchedEffect(showSearch) { if (showSearch) searchFocus.requestFocus() }
+    fun resetSearch() {
+        showSearch = false
+        searchInput = SearchInput()
+    }
+    fun closeSearch() {
+        resetSearch()
+        vm.search("")
+    }
+    fun openSearch() {
+        settings = false
+        showDrafts = false
+        vm.select(null)
+        showSearch = true
+    }
     fun confirmDelete(message: Message) { pendingDelete = message }
-    fun search() { vm.search(query, read = if (unreadOnly) false else null, hasAttachment = if (attachmentsOnly) true else null, after = after.takeIf { dateFilter && it.isNotBlank() }, before = before.takeIf { dateFilter && it.isNotBlank() }) }
+    fun search() = searchInput.submit(vm)
     val keyboard = Modifier.onPreviewKeyEvent { event ->
         if (event.type != KeyEventType.KeyDown) false
         else when {
-            (event.isCtrlPressed || event.isMetaPressed) && event.key == Key.K -> { showSearch = true; true }
+            (event.isCtrlPressed || event.isMetaPressed) && event.key == Key.K && state.composer == null -> { openSearch(); true }
             (event.isCtrlPressed || event.isMetaPressed) && event.key == Key.N && state.accounts.isNotEmpty() -> { vm.compose(); true }
-            event.key == Key.Escape -> { when { state.composer != null -> vm.closeComposer(); settings -> settings = false; showSearch -> { showSearch = false; vm.search("") }; state.selected != null -> vm.select(null) }; true }
+            event.key == Key.Escape -> { when { state.composer != null -> vm.closeComposer(); settings -> settings = false; state.selected != null -> vm.select(null); showSearch -> closeSearch() }; true }
             !editing && state.composer == null && !showSearch && !settings && event.key == Key.R && state.selected != null -> { vm.compose("reply", state.selected); true }
             !editing && state.composer == null && !showSearch && !settings && event.key == Key.Delete && state.selected != null -> { confirmDelete(state.selected); true }
             else -> false
@@ -118,14 +125,58 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
         val expanded = maxWidth >= 1100.dp
         val split = maxWidth >= 720.dp
         val navigation: @Composable () -> Unit = {
-            NavigationPanel(state, showDrafts, settings, onFolder = { vm.setFolder(it); settings = false; showDrafts = false; showSearch = false; unreadOnly = false; attachmentsOnly = false; dateFilter = false; after = ""; before = ""; scope.launch { drawer.close() } }, onAccount = { vm.setAccount(it); if (showSearch) search() }, onCompose = { vm.compose(); scope.launch { drawer.close() } }, onSettings = { settings = true; showDrafts = false; scope.launch { drawer.close() } }, onDrafts = { showDrafts = true; settings = false; showSearch = false; vm.select(null); scope.launch { drawer.close() } })
+            NavigationPanel(state, showDrafts, settings,
+                onFolder = {
+                    resetSearch()
+                    vm.setFolder(it)
+                    settings = false
+                    showDrafts = false
+                    scope.launch { drawer.close() }
+                },
+                onAccount = {
+                    vm.setAccount(it)
+                    if (showSearch) search()
+                    scope.launch { drawer.close() }
+                },
+                onCompose = { vm.compose(); scope.launch { drawer.close() } },
+                onSettings = {
+                    if (showSearch) closeSearch()
+                    vm.select(null)
+                    settings = true
+                    showDrafts = false
+                    scope.launch { drawer.close() }
+                },
+                onDrafts = {
+                    if (showSearch) closeSearch()
+                    showDrafts = true
+                    settings = false
+                    vm.select(null)
+                    scope.launch { drawer.close() }
+                }
+            )
         }
         ModalNavigationDrawer(drawerState = drawer, gesturesEnabled = !expanded, drawerContent = { if (!expanded) ModalDrawerSheet { navigation() } }) {
             Scaffold(snackbarHost = { SnackbarHost(snackbars) }, topBar = {
                 if (!expanded) TopAppBar(
-                    title = { Text(if (settings) "Settings" else if (showDrafts) "Drafts" else folderTitle(state.folder), style = MaterialTheme.typography.titleLarge) },
+                    title = {
+                        Column {
+                            Text(when {
+                                settings -> "Settings"
+                                showDrafts -> "Drafts"
+                                showSearch -> "Search mail"
+                                else -> folderTitle(state.folder)
+                            }, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (!showDrafts && !settings && (split || state.selected == null)) {
+                                Text(messageCount(state), style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                            }
+                        }
+                    },
                     navigationIcon = { IconButton(onClick = { if (!split && state.selected != null) vm.select(null) else scope.launch { drawer.open() } }) { Icon(if (!split && state.selected != null) Icons.AutoMirrored.Filled.ArrowBack else Icons.Default.Menu, if (!split && state.selected != null) "Back to messages" else "Open navigation") } },
-                    actions = { IconButton(onClick = { showSearch = !showSearch }) { Icon(Icons.Default.Search, "Search all mail") }; IconButton(onClick = vm::refresh, enabled = !state.loading) { Icon(Icons.Default.Refresh, "Refresh messages") } },
+                    actions = {
+                        if (!showSearch) IconButton(onClick = ::openSearch) { Icon(Icons.Default.Search, "Search all mail") }
+                        IconButton(onClick = vm::refresh, enabled = !state.loading) { Icon(Icons.Default.Refresh, "Refresh messages") }
+                    },
                 )
             }, floatingActionButton = {
                 if (!settings && state.accounts.isNotEmpty() && state.composer == null && state.selected == null && !expanded) ExtendedFloatingActionButton(onClick = { vm.compose() }, icon = { Icon(Icons.Default.Edit, null) }, text = { Text("Compose") })
@@ -139,35 +190,22 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                             LinearProgressIndicator(Modifier.fillMaxWidth())
                             if (state.loading) Text("Syncing mail · ${state.syncProcessed} updates saved", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelSmall)
                         }
-                        if (showSearch) {
-                            OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(12.dp).focusRequester(searchFocus), placeholder = { Text("Search subject, people and message content") }, leadingIcon = { Icon(Icons.Default.Search, null) }, trailingIcon = { IconButton(onClick = { query = ""; unreadOnly = false; attachmentsOnly = false; after = ""; before = ""; vm.search(""); showSearch = false }) { Icon(Icons.Default.Close, "Close search") } }, singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { search() }))
-                            FlowRow(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilterChip(selected = unreadOnly, onClick = { unreadOnly = !unreadOnly; search() }, label = { Text("Unread") })
-                                FilterChip(selected = attachmentsOnly, onClick = { attachmentsOnly = !attachmentsOnly; search() }, label = { Text("Has attachments") })
-                                FilterChip(selected = dateFilter, onClick = { dateFilter = !dateFilter; if (!dateFilter) search() }, label = { Text("Date range") })
-                            }
-                            if (dateFilter) Row(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(after, { after = it }, Modifier.weight(1f), label = { Text("After · YYYY-MM-DD") }, singleLine = true)
-                                OutlinedTextField(before, { before = it }, Modifier.weight(1f), label = { Text("Before · YYYY-MM-DD") }, singleLine = true)
-                            }
-                            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("Search includes mail beyond this page", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                TextButton(onClick = { search() }) { Text("Search") }
-                            }
+                        if (showSearch && (split || state.selected == null)) {
+                            MailSearchBar(state, searchInput, ::closeSearch, ::search)
                         }
                         when {
                             settings -> SettingsScreen(state, vm)
                             showDrafts -> DraftList(state, vm)
                             split -> Row(Modifier.weight(1f)) {
                                 Column(Modifier.width(if (expanded) MailSpace.list else 320.dp).fillMaxHeight()) {
-                                    ListHeader(state, vm, onSearch = if (expanded) ({ showSearch = true }) else null)
+                                    if (expanded) ListHeader(state, vm, onSearch = if (!showSearch) ::openSearch else null)
                                     MessageList(state, vm, ::confirmDelete)
                                 }
                                 VerticalDivider()
                                 Box(Modifier.weight(1f).fillMaxHeight()) { state.selected?.let { MessageDetail(it, state, vm, ::confirmDelete) } ?: EmptyPane("A little space to focus", "Choose a message to read it here.", Icons.Default.MarkEmailRead) }
                             }
                             state.selected != null -> MessageDetail(state.selected, state, vm, ::confirmDelete)
-                            else -> { ListHeader(state, vm); MessageList(state, vm, ::confirmDelete) }
+                            else -> MessageList(state, vm, ::confirmDelete)
                         }
                     }
                 }
@@ -236,10 +274,20 @@ private fun DraftList(state: AppState, vm: MailViewModel) {
 
 internal fun folderTitle(folder: String) = when(folder) { "sent" -> "Sent"; "star" -> "Starred"; else -> "Inbox" }
 
+private fun messageCount(state: AppState): String {
+    val count = state.messages.size
+    val more = if (state.nextSearchPage != null) "+" else ""
+    return "$count$more " + if (count == 1 && more.isEmpty()) "message" else "messages"
+}
+
 @Composable
-private fun ListHeader(state: AppState, vm: MailViewModel, onSearch: (() -> Unit)? = null) {
+private fun ListHeader(state: AppState, vm: MailViewModel, onSearch: (() -> Unit)?) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) { Text(folderTitle(state.folder), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold); Text(if (state.query.isBlank()) "${state.messages.size} messages" else "Results for “${state.query}”", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        Column(Modifier.weight(1f)) {
+            Text(if (state.search != null) "Search results" else folderTitle(state.folder),
+                style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text(messageCount(state), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         onSearch?.let { IconButton(onClick = it) { Icon(Icons.Default.Search, "Search all mail") } }
         IconButton(onClick = vm::refresh, enabled = !state.loading) { Icon(Icons.Default.Refresh, "Sync now") }
     }
@@ -248,8 +296,15 @@ private fun ListHeader(state: AppState, vm: MailViewModel, onSearch: (() -> Unit
 @Composable
 private fun MessageList(state: AppState, vm: MailViewModel, onDelete: (Message) -> Unit) {
     val haptics = LocalHapticFeedback.current
-    if (state.messages.isEmpty()) {
-        Box(Modifier.fillMaxSize()) { if (state.loading || state.searching) CircularProgressIndicator(Modifier.align(Alignment.Center)) else EmptyPane(if (state.query.isBlank()) "You're all caught up" else "No matching messages", if (state.query.isBlank()) "New mail will appear here. Pull your cloud into view with Refresh." else "Try another name or keyword.", Icons.Default.Inbox, vm::refresh) }
+    if (state.messages.isEmpty() && state.nextSearchPage == null) {
+        Box(Modifier.fillMaxSize()) {
+            when {
+                state.loading || state.searching -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                state.searchProblem != null -> Unit
+                state.search != null -> EmptyPane("No matching messages", "Try another keyword or remove a filter.", Icons.Default.Search)
+                else -> EmptyPane("You're all caught up", "No messages in this view.", Icons.Default.Inbox, vm::refresh)
+            }
+        }
     } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
         items(state.messages, key = { it.id }) { message ->
             var contextMenu by remember(message.id) { mutableStateOf(false) }
@@ -275,6 +330,11 @@ private fun MessageList(state: AppState, vm: MailViewModel, onDelete: (Message) 
             }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
+        }
+        if (state.nextSearchPage != null) item {
+            TextButton(vm::moreSearchResults, Modifier.fillMaxWidth(), enabled = !state.searching) {
+                Text("Load more results")
+            }
         }
     }
 }

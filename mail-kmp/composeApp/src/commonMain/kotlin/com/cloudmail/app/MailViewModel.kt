@@ -18,7 +18,6 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     private var authenticationGeneration = 0L
     private var closed = false
     private var searchJob: Job? = null
-    private var searchActive = false
     private var searchGeneration = 0L
     private var syncJob: Job? = null
     private var refreshJob: Job? = null
@@ -64,12 +63,33 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         platform.configureSync(settings.syncMinutes)
         val cached = store.summaries().associateBy { it.id }
         val selected = _state.value.selected?.let { store.message(it.id) }
-        val messages = cached.values.filter { !it.deleted && (snapshot.selectedAccountId == null || it.accountId == snapshot.selectedAccountId) && (if (snapshot.folder == "star") it.starred else it.folder == snapshot.folder) }.sortedWith(compareByDescending<Message> { it.receivedAt }.thenByDescending { it.id })
-        val drafts = store.drafts()
         val accounts = store.accounts()
+        val allowed = accounts.map { it.id }.toSet()
+        val messages = cached.values.filter {
+            !it.deleted && it.accountId in allowed &&
+                (snapshot.selectedAccountId == null || it.accountId == snapshot.selectedAccountId) && it.inFolder(snapshot.folder)
+        }.sortedWith(compareByDescending<Message> { it.receivedAt }.thenByDescending { it.id })
+        val drafts = store.drafts().filter { it.accountId in allowed }
         currentCoroutineContext().ensureActive()
         if (store.generation != generation || _state.value.session == null) return@withContext
-        _state.update { old -> if (old.folder != snapshot.folder || old.selectedAccountId != snapshot.selectedAccountId || old.query != snapshot.query) old else old.copy(drafts = drafts, accounts = accounts, messages = if (searchActive) old.messages.mapNotNull { found -> cached[found.id] }.filter { !it.deleted } else messages, selected = old.selected?.let { current -> if (cached[current.id]?.deleted != false) null else selected?.takeIf { it.id == current.id && !it.deleted } ?: current }, theme = settings.theme, textScale = settings.textScale, remoteImages = settings.remoteImages, defaultAccountId = settings.defaultAccountId, gestureRead = settings.gestureRead, gestureDelete = settings.gestureDelete, syncMinutes = settings.syncMinutes, dynamicColor = settings.dynamicColor, preferHtml = settings.preferHtml) }
+        _state.update { old ->
+            if (old.folder != snapshot.folder || old.selectedAccountId != snapshot.selectedAccountId ||
+                old.search != snapshot.search || old.session == null) return@update old
+            val results = old.search?.let { search ->
+                old.messages.mapNotNull { cached[it.id] }.filter { it.accountId in allowed && search.matchesFields(it) }
+            }
+            val detail = old.selected?.takeIf { it.accountId in allowed && cached[it.id]?.deleted == false }
+            old.copy(
+                drafts = if (old.drafts === snapshot.drafts) drafts else old.drafts.filter { it.accountId in allowed },
+                composer = old.composer?.takeIf { it.accountId in allowed },
+                accounts = accounts, messages = results ?: messages,
+                selected = detail?.let { current -> selected?.takeIf { it.id == current.id && !it.deleted } ?: current },
+                theme = settings.theme, textScale = settings.textScale, remoteImages = settings.remoteImages,
+                defaultAccountId = settings.defaultAccountId, gestureRead = settings.gestureRead,
+                gestureDelete = settings.gestureDelete, syncMinutes = settings.syncMinutes,
+                dynamicColor = settings.dynamicColor, preferHtml = settings.preferHtml
+            )
+        }
     }
     private suspend fun report(error: Throwable, preserveBusy: Boolean = false) {
         currentCoroutineContext().ensureActive()
@@ -129,20 +149,68 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }
     }
     fun clearError() { _state.update { it.copy(error = null) } }
-    fun setFolder(folder: String) { searchGeneration++; searchJob?.cancel(); searchActive = false; _state.update { it.copy(folder = folder, selected = null, query = "", searching = false) }; publishCache() }
-    fun selectFolder(folder: String) = setFolder(folder)
-    fun setAccount(id: Long?) { searchGeneration++; searchJob?.cancel(); searchActive = false; _state.update { it.copy(selectedAccountId = id, selected = null, query = "", searching = false) }; publishCache() }
-    fun search(query: String, read: Boolean? = null, hasAttachment: Boolean? = null, after: String? = null, before: String? = null) {
-        val generation = ++searchGeneration
+    private fun changeMailbox(folder: String, accountId: Long?) {
+        searchGeneration++
         searchJob?.cancel()
-        searchActive = query.isNotBlank() || read != null || hasAttachment != null || after != null || before != null
-        _state.update { it.copy(query = query, searching = searchActive) }
-        if (!searchActive) { publishCache(); return }
+        _state.update {
+            it.copy(folder = folder, selectedAccountId = accountId, selected = null, query = "",
+                search = null, searching = false, nextSearchPage = null, searchProblem = null, messages = emptyList())
+        }
+        publishCache()
+    }
+
+    fun setFolder(folder: String) = changeMailbox(folder, _state.value.selectedAccountId)
+    fun selectFolder(folder: String) = setFolder(folder)
+    fun setAccount(id: Long?) = changeMailbox(_state.value.folder, id)
+
+    fun search(query: String, read: Boolean? = null, hasAttachment: Boolean? = null,
+               after: String? = null, before: String? = null) {
+        val filters = parseMailSearch(query, _state.value.selectedAccountId, read, hasAttachment, after, before)
+        val active = query.isNotBlank() || read != null || hasAttachment != null || after != null || before != null
+        searchJob?.cancel()
+        searchGeneration++
+        val problem = filters.validationError()
+        _state.update {
+            it.copy(query = query, searching = active && problem == null, search = filters.takeIf { active },
+                searchProblem = problem, nextSearchPage = null, selected = null, messages = emptyList(), error = null)
+        }
+        if (!active) publishCache()
+        else if (problem == null) loadSearchPage(filters, null)
+    }
+
+    fun moreSearchResults() {
+        val state = _state.value
+        if (state.searching) return
+        val filters = state.search ?: return
+        val cursor = state.nextSearchPage ?: return
+        _state.update { it.copy(searching = true) }
+        loadSearchPage(filters, cursor)
+    }
+
+    private fun loadSearchPage(filters: MailSearch, cursor: String?) {
+        val generation = searchGeneration
         searchJob = sessionScope.launch {
-            delay(300)
-            try { val result = repository.search(query, read, hasAttachment, after, before, _state.value.folder, _state.value.selectedAccountId).filter { m -> !m.deleted && (_state.value.selectedAccountId == null || m.accountId == _state.value.selectedAccountId) && (if (_state.value.folder == "star") m.starred else m.folder == _state.value.folder) }; currentCoroutineContext().ensureActive(); _state.update { it.copy(messages = result, offline = false) } }
-            catch (error: Throwable) { currentCoroutineContext().ensureActive(); _state.update { it.copy(messages = store.messages().filter { m -> !m.deleted && (_state.value.selectedAccountId == null || m.accountId == _state.value.selectedAccountId) && (if (_state.value.folder == "star") m.starred else m.folder == _state.value.folder) && (read == null || m.read == read) && (hasAttachment == null || m.attachments.isNotEmpty() == hasAttachment) && (after.isNullOrBlank() || m.receivedAt.take(10) >= after) && (before.isNullOrBlank() || m.receivedAt.take(10) <= before) && listOf(m.subject, m.fromAddress, m.to.joinToString(), m.text).any { it.contains(query, true) } }) }; report(error, preserveBusy = true) }
-            finally { if (generation == searchGeneration) _state.update { it.copy(searching = false) } }
+            if (cursor == null) delay(300)
+            try {
+                val page = repository.searchPage(filters, cursor)
+                currentCoroutineContext().ensureActive()
+                _state.update {
+                    val existing = if (cursor == null) emptyList() else it.messages
+                    it.copy(messages = (existing + page.messages).distinctBy { message -> message.id },
+                        nextSearchPage = page.next, offline = false)
+                }
+            } catch (error: Throwable) {
+                currentCoroutineContext().ensureActive()
+                if (error is MailException && error.code == 0) {
+                    val local = withContext(platform.cacheDispatcher) {
+                        val accounts = store.accounts().map { it.id }.toSet()
+                        store.summaries(filters).filter { it.accountId in accounts }.sortedByDescending { it.id }
+                    }
+                    _state.update { it.copy(messages = local, nextSearchPage = null, offline = true) }
+                } else report(error, preserveBusy = true)
+            } finally {
+                if (generation == searchGeneration) _state.update { it.copy(searching = false) }
+            }
         }
     }
     fun select(message: Message?) {
@@ -304,7 +372,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         val generation = ++authenticationGeneration
         // Invalidate background credentials before waiting for in-flight cache work.
         platform.putSecret("session", null)
-        loginJob?.cancel(); sessionJob.cancel(); searchJob?.cancel(); syncJob?.cancel(); refreshJob?.cancel(); cacheJob?.cancel(); searchActive = false; searchGeneration++
+        loginJob?.cancel(); sessionJob.cancel(); searchJob?.cancel(); syncJob?.cancel(); refreshJob?.cancel(); cacheJob?.cancel(); searchGeneration++
         // Keep the old partition fixed until cancelled background SQL completes.
         // The next login joins that session job before changing the owner.
         store.invalidate(); api = null

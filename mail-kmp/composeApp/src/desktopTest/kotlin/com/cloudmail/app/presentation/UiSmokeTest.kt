@@ -36,6 +36,8 @@ class UiSmokeTest {
         onNodeWithText("Sign in").performClick()
         waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
         onNodeWithText("Welcome to your cloud").assertIsDisplayed()
+        onNode(hasText("Inbox") and hasAnySibling(hasText("1 message"))).assertIsDisplayed()
+        onNodeWithText("1 message").assertIsDisplayed()
         screenshot("inbox-compact-light")
         onNodeWithText("Welcome to your cloud").performClick()
         waitUntil(timeoutMillis = 10_000) { vm.state.value.selected?.read == true && platform.remoteRead }
@@ -51,6 +53,23 @@ class UiSmokeTest {
         onNodeWithText("Dark").performClick()
         screenshot("settings-compact-dark")
         onNodeWithText("Prefer HTML mail").assertIsDisplayed()
+    }
+
+    @Test fun searchSuggestionsAndFiltersAreKeyboardAndPointerAccessible() = runDesktopComposeUiTest(width = 960, height = 720) {
+        val vm = MailViewModel(UiPlatform())
+        setContent { Box(Modifier.requiredSize(960.dp, 720.dp)) { TestApp(vm) } }
+        vm.login("https://fixture.example", "reader@example.com", "test-only-password")
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
+        onNodeWithContentDescription("Search all mail").performClick()
+        onNodeWithText("Search subject, people and message content").performTextInput("sen")
+        onNodeWithText("From sender@example.com").performClick()
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.query == "from:sender@example.com" && !vm.state.value.searching }
+        onNodeWithText("Welcome to your cloud").assertIsDisplayed()
+        onNodeWithText("Unread").performClick()
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.search?.read == false && !vm.state.value.searching }
+        screenshot("search-medium")
+        onNodeWithContentDescription("Close search").performClick()
+        onNodeWithText("Welcome to your cloud").assertIsDisplayed()
     }
 
     @Test fun expandedInboxAndEmptyState() = runDesktopComposeUiTest(width = 1280, height = 900) {
@@ -171,6 +190,7 @@ private class UiPlatform(private val loginFailure: Boolean = false) : PlatformSe
             request.url.encodedPath.endsWith("/login") -> MailJson.encodeToString(Session("fixture-session", 1, account.email, 4_000_000_000))
             request.url.encodedPath.endsWith("/sync") -> MailJson.encodeToString(SyncPage(listOf(message.copy(read = remoteRead)), listOf(account), "fixture-cursor", false))
             request.url.encodedPath.endsWith("/messages/1") -> MailJson.encodeToString(message.copy(read = remoteRead))
+            request.url.encodedPath.endsWith("/messages") -> MailJson.encodeToString(MessagePage(listOf(message.copy(read = remoteRead))))
             request.url.encodedPath.endsWith("/actions") -> { remoteRead = true; MailJson.encodeToString(ActionResult("fixture-operation", message.copy(read = remoteRead))) }
             else -> "{}"
         }

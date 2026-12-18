@@ -112,17 +112,51 @@ const appService = {
   if(q.folder==='inbox'||q.folder==='sent') {conditions.push('e.type=?');args.push(q.folder==='sent'?1:0);}
   else if(q.folder==='starred') conditions.push('EXISTS(SELECT 1 FROM star s WHERE s.user_id=e.user_id AND s.email_id=e.email_id)');
   else if(q.folder) throw new BizError('Invalid folder',400);
+  const contains=column=>`instr(lower(COALESCE(${column},'')),lower(?))>0`;
+  for (const key of ['from', 'to', 'cc', 'bcc', 'subject']) {
+   if (q[key]?.length > 200) throw new BizError('Search field too long',400);
+  }
+  if (q.from) {
+   conditions.push(`(${contains('e.send_email')} OR ${contains('e.name')})`);
+   args.push(q.from,q.from);
+  }
+  for (const [key, column] of [['to', 'e.recipient'], ['cc', 'e.cc'], ['bcc', 'e.bcc']]) {
+   if (!q[key]) continue;
+   if (key === 'bcc') conditions.push('e.type=1');
+   const recipient = "CASE WHEN dest.type='text' THEN dest.value WHEN dest.type='object' THEN json_extract(dest.value,'$.address') END";
+   const addresses = `CASE WHEN json_valid(${column}) THEN CASE WHEN json_type(${column})='array' THEN ${column} END END`;
+   conditions.push(`EXISTS (SELECT 1 FROM json_each(${addresses}) dest WHERE ${contains(recipient)})`);
+   args.push(q[key]);
+  }
+  if (q.subject) {
+   conditions.push(contains('e.subject'));
+   args.push(q.subject);
+  }
+  if (q.starred !== undefined) {
+   if (!['true','false'].includes(q.starred)) throw new BizError('Invalid star filter',400);
+   conditions.push(`${q.starred==='false'?'NOT ':''}EXISTS(SELECT 1 FROM star s WHERE s.user_id=e.user_id AND s.email_id=e.email_id)`);
+  }
   if(q.q) {
    if(q.q.length>200) throw new BizError('Query too long',400);
    // D1 limits LIKE/GLOB pattern bytes. A complete subject plus UUID can exceed
    // that budget; instr preserves literal substring semantics without patterns.
-   const contains=column=>`instr(lower(COALESCE(${column},'')),lower(?))>0`;
    conditions.push(`(${['e.subject','e.send_email','e.recipient','e.text','e.name','e.content','e.cc'].map(contains).join(' OR ')} OR (e.type=1 AND ${contains('e.bcc')}))`);
    args.push(...Array(8).fill(q.q));
   }
-  for(const [key,column] of [['after','>='],['before','<=']]) if(q[key]) {const date=new Date(q[key]);if(!Number.isFinite(date.getTime()))throw new BizError('Invalid date',400);const inclusiveDayEnd=key==='before'&&/^\d{4}-\d{2}-\d{2}$/.test(q[key]);if(inclusiveDayEnd)date.setUTCDate(date.getUTCDate()+1);conditions.push(`e.create_time ${inclusiveDayEnd?'<':column} ?`);args.push(date.toISOString().slice(0,19).replace('T',' '));}
+  for (const [key, comparison] of [['after','>='], ['before','<=']]) {
+   if (!q[key]) continue;
+   const date = new Date(q[key]);
+   const dayOnly = /^\d{4}-\d{2}-\d{2}$/.test(q[key]);
+   if (!Number.isFinite(date.getTime()) || (dayOnly && date.toISOString().slice(0,10) !== q[key])) {
+    throw new BizError('Invalid date',400);
+   }
+   const inclusiveDayEnd = key === 'before' && dayOnly;
+   if (inclusiveDayEnd) date.setUTCDate(date.getUTCDate()+1);
+   conditions.push(`e.create_time ${inclusiveDayEnd ? '<' : comparison} ?`);
+   args.push(date.toISOString().slice(0,19).replace('T',' '));
+  }
   if(q.read!==undefined) {if(!['true','false'].includes(q.read)) throw new BizError('Invalid read filter',400);conditions.push('e.unread=?');args.push(q.read==='true'?1:0);}
-  if(q.hasAttachment!==undefined) {if(!['true','false'].includes(q.hasAttachment)) throw new BizError('Invalid attachment filter',400);conditions.push(`${q.hasAttachment==='false'?'NOT ':''}EXISTS(SELECT 1 FROM attachments x WHERE x.email_id=e.email_id AND x.user_id=e.user_id AND x.type=0)`);}
+  if(q.hasAttachment!==undefined) {if(!['true','false'].includes(q.hasAttachment)) throw new BizError('Invalid attachment filter',400);conditions.push(`${q.hasAttachment==='false'?'NOT ':''}EXISTS(SELECT 1 FROM attachments x WHERE x.email_id=e.email_id AND x.user_id=e.user_id AND x.type=0 AND COALESCE(x.content_id,'')='')`);}
   if(q.next) {conditions.push('e.email_id<?');args.push(numberId(q.next));}
   const limit=limitOf(q.limit);
   const {results}=await c.env.db.prepare(`${select} WHERE ${conditions.join(' AND ')} ORDER BY e.email_id DESC LIMIT ?`).bind(...args,limit+1).all();

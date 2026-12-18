@@ -94,16 +94,19 @@ class MailRepository(val store: MailStore, private val sessionIsValid: () -> Boo
             message.copy(html = html, cachedHtmlSource = if (html != message.html) message.html else "").also { store.saveMessage(it) }
         }
     }
-    suspend fun search(query: String, read: Boolean? = null, hasAttachment: Boolean? = null, after: String? = null, before: String? = null, folder: String? = null, accountId: Long? = null): List<Message> = withContext(store.dispatcher) {
+    suspend fun searchPage(filters: MailSearch, cursor: String?): MessagePage = withContext(store.dispatcher) {
         val generation = store.generation
         val client = api()
         return@withContext syncLock.withLock {
             checkSession(generation)
-            val messages = client.search(query, read, hasAttachment, after, before, folder, accountId)
+            val page = client.searchPage(filters, cursor)
             checkSession(generation)
-            messages.forEach { store.saveMessage(it) }
-            val cached = messages.mapNotNull { store.message(it.id) }.associateBy { it.id }
-            messages.map { message -> cached[message.id] ?: message }
+            val allowed = store.accounts().map { it.id }.toSet()
+            val messages = page.messages.filter { it.accountId in allowed }.mapNotNull { message ->
+                store.saveMessage(message)
+                store.message(message.id)?.takeIf(filters::matchesFields)?.summary()
+            }
+            page.copy(messages = messages)
         }
     }
     suspend fun send(draft: Draft): SendResult {
