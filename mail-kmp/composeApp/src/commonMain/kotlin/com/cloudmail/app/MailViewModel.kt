@@ -68,7 +68,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         if (snapshot.session == null) return
         val settings = store.settings()
         platform.configureSync(settings.syncMinutes)
-        val cached = store.summaries().associateBy { it.id }
+        val cached = store.mailbox()
         val selected = _state.value.selected?.let { store.message(it.id) }
         val accounts = store.accounts()
         val allowed = accounts.map { it.id }.toSet()
@@ -489,6 +489,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     fun dispose() {
         if (closed) return
         closed = true
+        store.invalidate()
         loginJob?.cancel(); sessionJob.cancel(); viewModelScope.cancel(); httpClient.close()
     }
     override fun onCleared() { dispose(); super.onCleared() }

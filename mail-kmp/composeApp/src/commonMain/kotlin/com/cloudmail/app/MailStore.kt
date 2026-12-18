@@ -1,6 +1,7 @@
 package com.cloudmail.app
 
 import com.cloudmail.db.MailDatabase
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.encodeToString
 
 /** All mailbox content, including queued actions and cursors, is authenticated-encrypted before SQL. */
@@ -10,8 +11,22 @@ class MailStore(private val platform: PlatformServices) {
     var generation: Long = 0
         private set
     var owner: String = ""
-        set(value) { field = value; generation++ }
-    fun invalidate() { generation++ }
+        set(value) { field = value; invalidate() }
+    fun invalidate() { generation++; index.value = null }
+    private class SummaryIndex(val generation: Long, val revision: ByteArray, val rows: Map<Long, Message>)
+    private val index = MutableStateFlow<SummaryIndex?>(null)
+
+    /** Warm folder changes reuse previews. A write from another connection changes the token too. */
+    internal fun mailbox(): Map<Long, Message> {
+        val session = generation
+        val prior = index.value
+        val revision = db.cacheQueries.entry(owner, "revision", "mail").executeAsOneOrNull()
+        if (prior != null && prior.generation == session && prior.revision.contentEquals(revision)) return prior.rows
+        val rows = summaries().associateBy { it.id }
+        // Read the token before the scan, so a concurrent write always invalidates this snapshot.
+        if (revision != null && generation == session) index.compareAndSet(prior, SummaryIndex(session, revision, rows))
+        return rows
+    }
     private inline fun <reified T> all(kind: String): List<T> = db.cacheQueries.entries(owner, kind).executeAsList().map { MailJson.decodeFromString(platform.decrypt(it.payload).decodeToString()) }
     private inline fun <reified T> put(kind: String, id: String, data: T) { db.cacheQueries.upsert(owner, kind, id, platform.encrypt(MailJson.encodeToString(data).encodeToByteArray())) }
     fun messages() = all<Message>("message")
@@ -39,10 +54,19 @@ class MailStore(private val platform: PlatformServices) {
     fun saveSettings(settings: Settings) = put("settings", "settings", settings)
     fun saveDraft(draft: Draft) = put("draft", draft.id, draft)
     fun deleteDraft(id: String) = db.cacheQueries.remove(owner, "draft", id)
-    fun queue(action: PendingAction, optimistic: Message) = db.transaction { put("action", action.operationId, action.copy(sequence = (pending().maxOfOrNull { it.sequence } ?: 0) + 1)); put("message", optimistic.id.toString(), optimistic) }
+    fun queue(action: PendingAction, optimistic: Message) = db.transaction {
+        put("action", action.operationId, action.copy(sequence = (pending().maxOfOrNull { it.sequence } ?: 0) + 1))
+        put("message", optimistic.id.toString(), optimistic)
+        db.cacheQueries.markMailboxChanged(owner)
+    }
     fun acknowledge(action: PendingAction, message: Message) = db.transaction { db.cacheQueries.remove(owner, "action", action.operationId); saveMessage(message) }
     fun dropAction(action: PendingAction) = db.cacheQueries.remove(owner, "action", action.operationId)
-    fun saveMessage(message: Message) { var merged = if (message.deleted) message.copy(text = "", html = "", attachments = emptyList(), inlineAttachments = emptyList(), cachedHtmlSource = "") else message; pending().filter { it.messageId == message.id }.forEach { merged = applyAction(merged, it) }; put("message", message.id.toString(), merged) }
+    fun saveMessage(message: Message) = db.transaction {
+        var merged = if (message.deleted) message.tombstone() else message
+        pending().filter { it.messageId == message.id }.forEach { merged = applyAction(merged, it) }
+        put("message", message.id.toString(), merged)
+        db.cacheQueries.markMailboxChanged(owner)
+    }
     /** The page, cursor and notification suppression state commit together. */
     fun merge(page: SyncPage, startReplay: Boolean = page.reset): List<Long> = db.transactionWithResult {
         // Keep the old ownership map until revoked intentions have been removed.
@@ -78,21 +102,26 @@ class MailStore(private val platform: PlatformServices) {
                 put("message", message.id.toString(), Message(message.id, knownAccount ?: 0, deleted = true))
             } else {
                 val cached = cachedMessages[message.id]?.takeIf { it.accountId in allowedAccounts }
-                var merged = if (message.deleted) message.copy(text = "", html = "", attachments = emptyList(), inlineAttachments = emptyList(), cachedHtmlSource = "")
+                var merged = if (message.deleted) message.tombstone()
                     else if (cached != null && cached.cachedHtmlSource == message.html && cached.cachedHtmlSource.isNotEmpty()) message.copy(html = cached.html, cachedHtmlSource = cached.cachedHtmlSource) else message
                 queued[message.id].orEmpty().forEach { merged = applyAction(merged, it) }
                 put("message", merged.id.toString(), merged)
                 if (cached == null && !merged.deleted) inserted += merged.id
             }
         }
+        if (page.reset || revokedIds.isNotEmpty() || page.messages.isNotEmpty()) db.cacheQueries.markMailboxChanged(owner)
         put("cursor", "cursor", page.cursor)
         if (!page.hasMore) db.cacheQueries.remove(owner, "replay", "replay")
         else if (startReplay) put("replay", "replay", true)
         inserted
     }
     fun clear() = clearOwner(owner)
-    fun clearOwner(owner: String) = db.cacheQueries.clearOwner(owner)
+    fun clearOwner(owner: String) {
+        db.cacheQueries.clearOwner(owner)
+        if (owner == this.owner) index.value = null
+    }
 }
+private fun Message.tombstone() = Message(id = id, accountId = accountId, deleted = true)
 internal fun Message.summary() = copy(text = text.take(512), html = "", inlineAttachments = emptyList(), cachedHtmlSource = "")
 
 fun applyAction(message: Message, action: PendingAction): Message = when(action.kind) {

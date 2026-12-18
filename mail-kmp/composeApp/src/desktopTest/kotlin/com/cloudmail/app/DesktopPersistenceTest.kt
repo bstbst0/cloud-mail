@@ -7,6 +7,54 @@ import java.nio.file.Files
 import kotlin.test.*
 
 class DesktopPersistenceTest {
+    @Test fun warmSummariesTrackChangesFromOtherConnectionsAndNeverCrossSessions() {
+        val directory = Files.createTempDirectory("mail-index")
+        val file = directory.resolve("mail.db").toFile()
+        val base = TestPlatform(io.ktor.client.HttpClient(testEngine { error("Network unused") }))
+        val opened = mutableListOf<SqlDriver>()
+        val platform = object : PlatformServices by base {
+            override fun databaseDriver(): SqlDriver {
+                val fresh = !file.exists()
+                return JdbcSqliteDriver("jdbc:sqlite:${file.absolutePath}").also {
+                    opened += it
+                    if (fresh) MailDatabase.Schema.create(it)
+                }
+            }
+        }
+        try {
+            val reader = MailStore(platform).apply { owner = "first" }
+            val writer = MailStore(platform).apply { owner = "first" }
+            val accounts = listOf(Account(1, "user@example.invalid"))
+            val mail = Message(2, 1, text = "Saved", html = "<p>Saved</p>")
+            writer.merge(SyncPage(listOf(mail), accounts, "initial", false))
+            val initial = reader.mailbox()
+            assertEquals(mail.summary(), initial[2])
+            writer.merge(SyncPage(emptyList(), accounts, "quiet", false))
+            assertSame(initial, reader.mailbox())
+            writer.saveMessage(mail.copy(text = "Edited"))
+            assertEquals("Edited", reader.mailbox()[2]?.text)
+            val action = PendingAction("read-message", 2, "read", true)
+            reader.queue(action, mail.copy(read = true))
+            assertTrue(reader.mailbox().getValue(2).read)
+            writer.acknowledge(action, mail.copy(starred = true))
+            assertTrue(reader.mailbox().getValue(2).starred)
+            reader.owner = "second"
+            assertTrue(reader.mailbox().isEmpty())
+            reader.owner = "first"
+            assertTrue(reader.mailbox().getValue(2).starred)
+            writer.merge(SyncPage(emptyList(), emptyList(), "revoked", false))
+            assertTrue(reader.mailbox().isEmpty())
+            writer.merge(SyncPage(listOf(mail), accounts, "reset", false, true))
+            assertEquals(mail.summary(), reader.mailbox()[2])
+            writer.clear()
+            assertTrue(reader.mailbox().isEmpty())
+        } finally {
+            opened.forEach { it.close() }
+            base.httpClient().close()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun encryptedOfflineMailDraftAndQueueSurviveDatabaseReopen() {
         val directory = Files.createTempDirectory("cloudmail-offline-fixture")
         val file = directory.resolve("mail.db").toFile()

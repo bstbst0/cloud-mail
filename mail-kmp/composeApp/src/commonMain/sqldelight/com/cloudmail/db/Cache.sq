@@ -13,6 +13,9 @@ entryIds:
 SELECT id FROM encrypted_entry WHERE owner = ? AND kind = ?;
 upsert:
 INSERT OR REPLACE INTO encrypted_entry(owner, kind, id, payload) VALUES (?, ?, ?, ?);
+-- An opaque invalidation token shared by foreground and background SQLite connections.
+markMailboxChanged:
+INSERT OR REPLACE INTO encrypted_entry(owner, kind, id, payload) VALUES (?, 'revision', 'mail', randomblob(16));
 remove:
 DELETE FROM encrypted_entry WHERE owner = ? AND kind = ? AND id = ?;
 clearKind:

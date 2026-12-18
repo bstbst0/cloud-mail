@@ -173,6 +173,7 @@ class MailboxScaleTest {
             }
             val expected = (size downTo 1).filter { it % 4 != 2 && it % 5 != 3 }.map(Int::toLong)
             assertTrue(expected == inbox.map { it.id }, "Incorrect account, folder or inbox order")
+            assertTrue(fixture.decryptions < 20, "A warm folder change decrypted ${fixture.decryptions} records")
 
             val search = fixture.measure("offline_search") {
                 model.search("in:inbox mailboxneedle", read = false)
