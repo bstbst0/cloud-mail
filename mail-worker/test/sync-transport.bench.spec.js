@@ -25,10 +25,15 @@ async function measure(query) {
   },
  });
  const ms = Date.now() - started, requests = run.pages.length;
+ const expanded = run.pages.filter(page => page.ids.length > 5);
+ const regular = run.pages.filter(page => page.ids.length <= 5);
  return {
   query, requests, ms, msPerRequest: +(ms / requests).toFixed(2), first, first100,
   maxPageMessages: Math.max(...run.pages.map(p => p.ids.length)),
   maxPageBytes: Math.max(...run.pages.map(p => p.bytes)),
+  maxExpandedBytes: Math.max(0, ...expanded.map(page => page.bytes)),
+  maxRegularBytes: Math.max(0, ...regular.map(page => page.bytes)),
+  expandedPages: expanded.length,
   totalBytes: run.pages.reduce((s, p) => s + p.bytes, 0),
   simulatedWindows: windows,
   projectedLowerBoundSeconds: (Math.ceil(requests / RATE_WINDOW) - 1) * 60 + ms / 1000,
@@ -75,6 +80,9 @@ describe.runIf(import.meta.env.MODE === 'sync-bench')('Sync transport benchmark'
     const legacy = await measure(LEGACY), batch = await measure(BATCH);
     expect(Object.fromEntries(batch.cache)).toEqual(Object.fromEntries(legacy.cache));
     expect(batch.cache.size).toBe(count + 2);
+    expect(batch.maxExpandedBytes).toBeLessThanOrEqual(256 * 1024);
+    expect(batch.expandedPages).toBeGreaterThan(0);
+    expect(legacy.expandedPages).toBe(0);
     for (const result of [legacy, batch]) {
      delete result.cache;
      console.log('SYNC_BENCH ' + JSON.stringify({scenario: name, messages: count + 2, round, ...result}));
@@ -89,6 +97,9 @@ describe.runIf(import.meta.env.MODE === 'sync-bench')('Sync transport benchmark'
     firstPageMessages: rounds[0][mode].first.messages,
     medianProjectedLowerBoundSeconds: median(rounds.map(r => r[mode].projectedLowerBoundSeconds)),
     maxPageBytes: rounds[0][mode].maxPageBytes, totalBytes: rounds[0][mode].totalBytes,
+    maxRegularBytes: rounds[0][mode].maxRegularBytes,
+    maxExpandedBytes: rounds[0][mode].maxExpandedBytes,
+    expandedPages: rounds[0][mode].expandedPages,
    });
    console.log('SYNC_BENCH_SUMMARY ' + JSON.stringify({scenario: name, messages: count + 2, legacy: summary('legacy'), batch: summary('batch')}));
   }, 1_800_000);
