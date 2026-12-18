@@ -11,6 +11,7 @@ private const val WINDOW_BYTES = 512L * 1024
 class MailStore(private val platform: PlatformServices) {
     val dispatcher get() = platform.cacheDispatcher
     private val db = MailDatabase(platform.databaseDriver())
+    private val previews = if (platform.persistMailboxPreviews) MailboxPreviews(db, platform) else null
     var generation: Long = 0
         private set
     var owner: String = ""
@@ -28,8 +29,9 @@ class MailStore(private val platform: PlatformServices) {
     /** Warm folder changes reuse previews. A write from another connection changes the token too. */
     internal fun mailbox(): Map<Long, Message> {
         val session = generation
+        val partition = owner
         val prior = index.value
-        val revision = db.cacheQueries.mailboxRevision(owner).executeAsOneOrNull()
+        val revision = db.cacheQueries.mailboxRevision(partition).executeAsOneOrNull()
         if (prior != null && prior.generation == session && prior.revision.contentEquals(revision)) {
             if (prior.pending == null) return prior.rows
             // Copy once per publication. Old immutable snapshots can still be in use by readers.
@@ -41,7 +43,11 @@ class MailStore(private val platform: PlatformServices) {
             index.compareAndSet(prior, SummaryIndex(session, prior.revision, updated))
             return updated
         }
-        val rows = summaries().associateBy { it.id }
+        val restored = revision?.let { previews?.restore(partition, it) }
+        val rows = restored ?: summaries().associateBy { it.id }
+        if (restored == null && revision != null && generation == session) {
+            previews?.backfill(partition, revision, rows.values)
+        }
         // Read the token before the scan, so a concurrent write always invalidates this snapshot.
         if (revision != null && generation == session) index.compareAndSet(prior, SummaryIndex(session, revision, rows))
         return rows
@@ -182,8 +188,9 @@ class MailStore(private val platform: PlatformServices) {
         it.generation == generation && it.revision.contentEquals(db.cacheQueries.mailboxRevision(owner).executeAsOneOrNull())
     }
 
-    private fun TransactionCallbacks.markChanged(prior: SummaryIndex?, changes: List<Message>?) {
-        db.cacheQueries.markMailboxChanged(owner)
+    private fun TransactionCallbacks.markChanged(prior: SummaryIndex?, changes: List<Message>?, reset: Boolean = false) {
+        if (previews != null) previews.commit(owner, changes, reset)
+        else db.cacheQueries.markMailboxChanged(owner)
         if (prior == null || changes == null) return
         val revision = db.cacheQueries.mailboxRevision(owner).executeAsOne()
         val updated = SummaryIndex(prior.generation, revision, prior.rows, SummaryPage(changes, prior.pending))
@@ -193,7 +200,7 @@ class MailStore(private val platform: PlatformServices) {
     private fun TransactionCallbacks.writeMessage(message: Message) {
         val prior = currentIndex()
         put("message", message.id.toString(), message)
-        markChanged(prior, prior?.let { listOf(message.summary()) })
+        markChanged(prior, listOf(message.summary()))
     }
 
     fun queue(action: PendingAction, fallback: Message) = db.transaction {
@@ -237,7 +244,9 @@ class MailStore(private val platform: PlatformServices) {
         val allowedAccounts = page.accounts.map { it.id }.toSet()
         val ownershipChanged = priorAccounts.map { it.id }.toSet() != allowedAccounts
         val prior = if (!page.reset && !ownershipChanged && page.messages.isNotEmpty()) currentIndex() else null
-        val changes = prior?.let { mutableListOf<Message>() }
+        val changes = if (prior != null || (previews != null && (page.reset || !ownershipChanged))) {
+            mutableListOf<Message>()
+        } else null
         val cachedMessages = if (ownershipChanged) summaries().associateBy { it.id }
             else page.messages.mapNotNull { message(it.id) }.associateBy { it.id }
         val revokedIds = cachedMessages.values.filter { it.accountId !in allowedAccounts }.map { it.id }.toSet() +
@@ -281,7 +290,7 @@ class MailStore(private val platform: PlatformServices) {
                 if (cached == null && !merged.deleted) inserted += merged.id
             }
         }
-        if (page.reset || revokedIds.isNotEmpty() || page.messages.isNotEmpty()) markChanged(prior, changes)
+        if (page.reset || revokedIds.isNotEmpty() || page.messages.isNotEmpty()) markChanged(prior, changes, page.reset)
         put("cursor", "cursor", page.cursor)
         if (startReplay) db.cacheQueries.clearKind(owner, "arrival")
         if (!page.hasMore || startReplay) put("replay", "replay", page.hasMore)
