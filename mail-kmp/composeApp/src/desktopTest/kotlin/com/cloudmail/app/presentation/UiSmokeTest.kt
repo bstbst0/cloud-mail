@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
@@ -25,6 +26,33 @@ import kotlin.test.assertFalse
 import org.jetbrains.skia.Image
 
 class UiSmokeTest {
+    @Test fun resizingAcrossNavigationModesDoesNotOpenOrLeaveAnInvisibleDrawer() =
+        runDesktopComposeUiTest(width = 1280, height = 900) {
+            val vm = MailViewModel(UiPlatform())
+            val windowWidth = mutableStateOf(1280.dp)
+            setContent { Box(Modifier.requiredSize(windowWidth.value, 900.dp)) { TestApp(vm) } }
+            vm.login("https://fixture.example", "reader@example.com", "test-only-password")
+            waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
+            onNodeWithText("Welcome to your cloud").performTouchInput { click() }
+            waitUntil(timeoutMillis = 10_000) { vm.state.value.selected != null }
+            runOnIdle { windowWidth.value = 540.dp }
+            onNodeWithText("Settings").assertIsNotDisplayed()
+            onNodeWithContentDescription("Back to messages").performTouchInput { click() }
+            onNodeWithContentDescription("Open navigation").performTouchInput { click() }
+            onNodeWithText("Settings").assertIsDisplayed()
+            runOnIdle { windowWidth.value = 1280.dp }
+            onNodeWithText("Settings").performTouchInput { click() }
+            onNodeWithText("Prefer HTML mail").assertIsDisplayed()
+            onRoot().performKeyInput { keyDown(Key.CtrlLeft); pressKey(Key.K); keyUp(Key.CtrlLeft) }
+            onNodeWithText("Search subject, people and message content").assertIsDisplayed()
+            onRoot().performKeyInput { pressKey(Key.Escape) }
+            runOnIdle { windowWidth.value = 540.dp }
+            onNodeWithText("Settings").assertIsNotDisplayed()
+            runOnIdle { windowWidth.value = 1280.dp }
+            onNodeWithText("Welcome to your cloud").performTouchInput { click() }
+            onNodeWithText("Reply").assertIsDisplayed()
+        }
+
     @Test fun compactLoginReadComposeAndSettings() = runDesktopComposeUiTest(width = 420, height = 780) {
         val platform = UiPlatform()
         val vm = MailViewModel(platform)

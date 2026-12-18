@@ -82,13 +82,11 @@ internal fun LoginScreen(state: AppState, vm: MailViewModel) {
 
 @Composable
 internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
-    val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbars = remember { SnackbarHostState() }
     LaunchedEffect(state.sendStatus) { if (state.sendStatus == "sent") snackbars.showSnackbar("Message sent") }
     val workspaceFocus = remember { FocusRequester() }
     var showSearch by remember { mutableStateOf(false) }
-    LaunchedEffect(showSearch) { if (!showSearch) workspaceFocus.requestFocus() }
     var settings by remember { mutableStateOf(false) }
     var showDrafts by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<Message?>(null) }
@@ -124,6 +122,12 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
     BoxWithConstraints(Modifier.fillMaxSize().then(keyboard).focusRequester(workspaceFocus).focusable()) {
         val expanded = maxWidth >= 1100.dp
         val split = maxWidth >= 720.dp
+        // An empty modal drawer has coincident open/closed anchors and can intercept input.
+        val drawer = if (expanded) null else rememberDrawerState(DrawerValue.Closed)
+        fun closeDrawer() {
+            if (drawer != null) scope.launch { drawer.close() }
+        }
+        LaunchedEffect(showSearch, expanded) { if (!showSearch) workspaceFocus.requestFocus() }
         val navigation: @Composable () -> Unit = {
             NavigationPanel(state, showDrafts, settings,
                 onFolder = {
@@ -131,33 +135,33 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                     vm.setFolder(it)
                     settings = false
                     showDrafts = false
-                    scope.launch { drawer.close() }
+                    closeDrawer()
                 },
                 onAccount = {
                     vm.setAccount(it)
                     if (showSearch) search()
-                    scope.launch { drawer.close() }
+                    closeDrawer()
                 },
-                onCompose = { vm.compose(); scope.launch { drawer.close() } },
+                onCompose = { vm.compose(); closeDrawer() },
                 onSettings = {
                     if (showSearch) closeSearch()
                     vm.select(null)
                     settings = true
                     showDrafts = false
-                    scope.launch { drawer.close() }
+                    closeDrawer()
                 },
                 onDrafts = {
                     if (showSearch) closeSearch()
                     showDrafts = true
                     settings = false
                     vm.select(null)
-                    scope.launch { drawer.close() }
+                    closeDrawer()
                 }
             )
         }
-        ModalNavigationDrawer(drawerState = drawer, gesturesEnabled = !expanded, drawerContent = { if (!expanded) ModalDrawerSheet { navigation() } }) {
+        val content: @Composable () -> Unit = {
             Scaffold(snackbarHost = { SnackbarHost(snackbars) }, topBar = {
-                if (!expanded) TopAppBar(
+                if (drawer != null) TopAppBar(
                     title = {
                         Column {
                             Text(when {
@@ -211,6 +215,12 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                 }
             }
         }
+        if (drawer == null) content()
+        else ModalNavigationDrawer(
+            drawerState = drawer,
+            drawerContent = { ModalDrawerSheet { navigation() } },
+            content = content
+        )
     }
     pendingDelete?.let { message ->
         AlertDialog(onDismissRequest = { pendingDelete = null }, title = { Text("Delete this message?") }, text = { Text(message.subject.ifBlank { "(No subject)" }) }, confirmButton = { TextButton(onClick = {

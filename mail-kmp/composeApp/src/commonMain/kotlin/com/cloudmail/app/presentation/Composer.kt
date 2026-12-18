@@ -35,7 +35,7 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
     DisposableEffect(Unit) { onDispose { onEditing(false) } }
     fun saveRich(next: RichText) { rich = next; vm.updateDraft(draft.copy(text = next.text, html = next.html())) }
     Dialog(onDismissRequest = { if (!state.sending) vm.closeComposer() }, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = !state.sending, dismissOnClickOutside = !state.sending)) {
-        Surface(Modifier.widthIn(max = 840.dp).fillMaxWidth().fillMaxHeight(.94f).padding(12.dp), shape = MaterialTheme.shapes.large, tonalElevation = 4.dp) {
+        Surface(Modifier.widthIn(max = 840.dp).fillMaxWidth().heightIn(max = 960.dp).padding(12.dp), shape = MaterialTheme.shapes.large, tonalElevation = 4.dp) {
             Column(Modifier.imePadding()) {
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val compact = maxWidth < 360.dp * LocalDensity.current.fontScale || (draft.operationId != null && maxWidth < 480.dp)
@@ -67,7 +67,7 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                 }
                 if (state.sending || state.preparingAttachments) LinearProgressIndicator(Modifier.fillMaxWidth())
                 HorizontalDivider()
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Box {
                         OutlinedButton(
                             onClick = { fromMenu = true },
