@@ -32,12 +32,16 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     private var draftSyncJob: Job? = null
     private var draftTimer: Job? = null
     private var draftSyncRequested = false
+    private var checkRestoredSends = false
     init {
         val server = platform.secret("server") ?: platform.defaultServerUrl
         val session = platform.secret("session")?.let { runCatching { MailJson.decodeFromString<Session>(it) }.getOrNull() }
         val validServer = runCatching { ApiClient.validatedServer(server, platform.allowLocalHttp) }.isSuccess
         if (session != null && validServer && !sessionExpired(session)) {
-            attach(server, session); publishCache(); refresh()
+            attach(server, session)
+            checkRestoredSends = true
+            publishCache()
+            refresh()
         } else {
             if (session != null) {
                 val owner = "$server#${session.userId}"
@@ -185,6 +189,17 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                     publishCacheNow()
                     if (!initial) platform.notifyMail(arrived)
                     _state.update { it.copy(loading = false, offline = false) }
+                    if (checkRestoredSends) {
+                        checkRestoredSends = false
+                        val restored = _state.value.drafts.mapNotNull { it.operationId }
+                        if (restored.isNotEmpty()) sessionScope.launch {
+                            try {
+                                reconcileSends(restored)
+                            } catch (error: Exception) {
+                                report(error, preserveBusy = true)
+                            }
+                        }
+                    }
                     syncDraftsNow()
                 } catch (error: Throwable) {
                     currentCoroutineContext().ensureActive()
@@ -542,11 +557,39 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
 
     private enum class SendRecovery { Check, Retry, Release }
 
+    // After the first successful refresh, check existing operations without resubmitting mail.
+    private suspend fun reconcileSends(restored: List<String>) {
+        for ((position, id) in restored.withIndex()) {
+            if (position > 0 && position % 12 == 0) delay(15_000)
+            val draft = _state.value.drafts.firstOrNull { it.operationId == id } ?: continue
+            if (draft.id == _state.value.composer?.id) continue
+            val updated = try {
+                deliveryUpdate(draft, repository.sendStatus(id))
+            } catch (error: MailException) {
+                when (error.code) {
+                    404 -> if (draft.serverUncertain) continue else draft.copy(sendStatus = "missing")
+                    401 -> { report(error, preserveBusy = true); return }
+                    0, 429 -> return
+                    else -> continue
+                }
+            }
+            if (updated == draft) continue
+            currentCoroutineContext().ensureActive()
+            withContext(store.dispatcher) {
+                store.draftTransaction {
+                    if (draft.id == _state.value.composer?.id || store.draft(draft.id) != draft) return@draftTransaction
+                    if (updated == null) store.deleteDraft(draft.id) else store.writeDraft(updated)
+                }
+            }
+            publishCacheNow()
+        }
+    }
+
     private fun recoverSend(action: SendRecovery) {
         val state = _state.value
         val draft = state.composer ?: return
         val id = draft.operationId ?: return
-        if (state.sending || (action != SendRecovery.Check && draft.sendStatus != "missing")) return
+        if (state.sending || (action != SendRecovery.Check && (state.offline || draft.sendStatus != "missing"))) return
         if (action == SendRecovery.Retry) persistDraft(draft.copy(sendStatus = "pending"), sending = true)
         _state.update { it.copy(sending = true, error = null) }
         sessionScope.launch {
@@ -566,13 +609,16 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 }
                 // A missing lookup can race an in-flight POST. Keep the ID and
                 // content locked until the server confirms a terminal result.
-                if (action == SendRecovery.Check && error is MailException && error.code == 404) {
+                if (action == SendRecovery.Check && error is MailException && error.code == 404 && !draft.serverUncertain) {
                     persistDraft(draft.copy(sendStatus = "missing"))
                     _state.update { it.copy(offline = false) }
                     return@launch
                 }
-                persistDraft(draft.copy(sendStatus = "uncertain"))
-                report(error, preserveBusy = true)
+                if (action == SendRecovery.Retry) persistDraft(draft.copy(sendStatus = "uncertain"))
+                else _state.update { it.copy(sending = false) }
+                if (action == SendRecovery.Release && error is MailException && error.code == 404) {
+                    _state.update { it.copy(error = "Returning to editing requires a server update. Check delivery again before retrying.") }
+                } else report(error, preserveBusy = true)
             }
         }
     }
@@ -589,24 +635,42 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }
         if (draft.operationId == null && !draft.needsReview) scheduleDraftSync()
     }
-    private fun handleSendResult(draft: Draft, result: SendResult) {
-        if (!isCurrentSend(draft)) return
+    private fun deliveryUpdate(draft: Draft, result: SendResult): Draft? {
         if (result.operationId != draft.operationId) {
             throw MailException(502, "The delivery response belongs to another operation. Check delivery again.", transient = false)
         }
-        if (result.status !in listOf("sent", "failed", "pending", "uncertain")) {
-            throw MailException(502, "Unknown delivery status. Check delivery again.", transient = false)
+        return when (result.status) {
+            "sent" -> null
+            "failed" -> draft.copy(operationId = null, sendStatus = "failed", serverUncertain = false)
+            "pending", "uncertain" -> draft.copy(sendStatus = result.status, serverUncertain = result.status == "uncertain")
+            else -> throw MailException(502, "Unknown delivery status. Check delivery again.", transient = false)
         }
+    }
+    private fun handleSendResult(draft: Draft, result: SendResult) {
+        if (!isCurrentSend(draft)) return
+        val updated = deliveryUpdate(draft, result)
         _state.update { it.copy(offline = false) }
-        if (result.status == "sent") {
+        if (updated == null) {
             store.deleteDraft(draft.id)
             _state.update { state -> state.copy(composer = null, sending = false, sendStatus = "sent",
                 drafts = state.drafts.filterNot { it.id == draft.id }) }
             refresh()
         } else {
-            persistDraft(draft.copy(sendStatus = result.status,
-                operationId = if (result.status == "failed") null else draft.operationId))
+            persistDraft(updated)
             _state.update { it.copy(error = null) }
+        }
+    }
+
+    fun reviewUncertainSend(operationId: String, makeCopy: Boolean) {
+        val state = _state.value
+        val draft = state.composer ?: return
+        if (state.sending || !draft.serverUncertain || draft.sendStatus != "uncertain" ||
+            draft.operationId != operationId) return
+        if (makeCopy) {
+            persistDraft(draft.copy(id = platform.randomId(), operationId = null, sendStatus = null, serverUncertain = false))
+        } else {
+            store.deleteDraft(draft.id)
+            _state.update { it.copy(composer = null, sendStatus = null, drafts = it.drafts - draft) }
         }
     }
     fun addAttachment() {
@@ -653,6 +717,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         // Keep the old partition fixed until cancelled background SQL completes.
         // The next login joins that session job before changing the owner.
         store.invalidate(); api = null
+        checkRestoredSends = false
         _state.value = AppState(serverUrl = platform.secret("server") ?: platform.defaultServerUrl, secureStorage = platform.persistentSecureStorage, error = error)
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             withContext(NonCancellable) { repository.clearOwnerIf(owner) { generation == authenticationGeneration || store.owner != owner } }

@@ -380,6 +380,8 @@ class ViewModelTest {
     @Test fun missingSendRequiresExplicitRecoveryAndSurvivesReopening() = runTest {
         val sent = mutableListOf<SendRequest>()
         var releaseStatus = "pending"
+        var releaseError: HttpStatusCode? = null
+        var lookupError = HttpStatusCode.NotFound
         val client = HttpClient(testEngine { request ->
             val data = when (val path = request.url.encodedPath.substringAfterLast('/')) {
                 "login" -> MailJson.encodeToString(Session("raw", 1, "me@example.com", Long.MAX_VALUE))
@@ -391,11 +393,12 @@ class ViewModelTest {
                 "release" -> {
                     val body = MailJson.decodeFromString<Map<String, String>>((request.body as io.ktor.http.content.TextContent).text)
                     assertEquals(mapOf("operationId" to sent.first().operationId), body)
+                    releaseError?.let { return@testEngine respond("", it) }
                     MailJson.encodeToString(SendResult(sent.first().operationId, releaseStatus))
                 }
                 else -> {
                     assertEquals(sent.first().operationId, path)
-                    return@testEngine respond("", HttpStatusCode.NotFound)
+                    return@testEngine respond("", lookupError)
                 }
             }
             respond("""{"code":200,"data":$data}""")
@@ -412,6 +415,20 @@ class ViewModelTest {
             assertEquals(1, sent.size)
             vm.checkSendStatus()
             assertEquals("missing", vm.state.value.composer?.sendStatus)
+            val locked = vm.state.value.composer
+            lookupError = HttpStatusCode.InternalServerError
+            vm.checkSendStatus()
+            assertEquals(locked, vm.state.value.composer)
+            assertFalse(vm.state.value.sending)
+            lookupError = HttpStatusCode.NotFound
+            for (status in listOf(HttpStatusCode.ServiceUnavailable, HttpStatusCode.NotFound)) {
+                releaseError = status
+                vm.releaseMissingSend()
+                assertEquals(locked, vm.state.value.composer)
+                assertFalse(vm.state.value.sending)
+            }
+            assertTrue(vm.state.value.error.orEmpty().contains("server update"))
+            releaseError = null
             vm.discardDraft()
             vm.updateDraft(draft.copy(text = "different content"))
             assertEquals("Only once", vm.state.value.composer?.text)
@@ -437,6 +454,54 @@ class ViewModelTest {
             assertEquals(2, sent.size)
         } finally {
             vm.dispose()
+        }
+    }
+
+    @Test fun restartAfterClaimChecksOnlyExistingIdsAndPreservesUnrecordedContent() = runTest {
+        val account = Account(1, "reader@example.invalid")
+        val page = SyncPage(emptyList(), listOf(account), "cursor", false)
+        val statuses = listOf("missing", "sent", "pending", "failed", "uncertain", "unrelated")
+        val checks = mutableListOf<String>()
+        val client = HttpClient(testEngine { request ->
+            assertEquals(HttpMethod.Get, request.method)
+            val path = request.url.encodedPath.substringAfterLast('/')
+            val data = if (path == "sync") MailJson.encodeToString(page) else {
+                checks += path
+                val status = path.removePrefix("operation-")
+                if (status == "missing") return@testEngine respond("", HttpStatusCode.NotFound)
+                val result = if (status == "unrelated") SendResult("someone-else", "sent") else SendResult(path, status)
+                MailJson.encodeToString(result)
+            }
+            respond("""{"code":200,"data":$data}""")
+        })
+        val base = TestPlatform(client)
+        base.databaseDriver().use { driver ->
+            val platform = object : PlatformServices by base { override fun databaseDriver() = driver }
+            platform.putSecret("server", "https://cloud.test")
+            platform.putSecret("session", MailJson.encodeToString(Session("fixture", 1, account.email, Long.MAX_VALUE)))
+            val store = MailStore(platform).apply { owner = "https://cloud.test#1" }
+            store.merge(page)
+            val original = Draft("missing", 1, to = "recipient@example.invalid", text = "Kept after claim",
+                operationId = "operation-missing", sendStatus = "pending")
+            statuses.forEach { store.saveDraft(original.copy(id = it, operationId = "operation-$it")) }
+            val vm = newViewModel(platform)
+            try {
+                runCurrent()
+                assertEquals(statuses.map { "operation-$it" }.sorted(), checks.sorted())
+                assertNull(store.draft("sent"))
+                assertEquals(original.copy(sendStatus = "missing"), store.draft("missing"))
+                assertEquals("pending", store.draft("pending")?.sendStatus)
+                assertEquals("operation-unrelated", store.draft("unrelated")?.operationId)
+                assertNull(store.draft("failed")?.operationId)
+                assertEquals("failed", store.draft("failed")?.sendStatus)
+                assertEquals("uncertain", store.draft("uncertain")?.sendStatus)
+                assertEquals(store.drafts().toSet(), vm.state.value.drafts.toSet())
+                vm.refresh()
+                runCurrent()
+                assertEquals(statuses.size, checks.size)
+            } finally {
+                vm.dispose()
+            }
         }
     }
 

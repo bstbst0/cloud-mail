@@ -56,7 +56,12 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                             if (state.sending) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                             else Icon(if (draft.operationId != null) Icons.Default.Refresh else Icons.AutoMirrored.Filled.Send, null, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text(if (state.sending) "Please wait…" else if (draft.operationId != null) "Check delivery" else "Send")
+                            Text(when {
+                                state.sending -> "Please wait…"
+                                draft.operationId == null -> "Send"
+                                state.offline -> "Reconnect"
+                                else -> "Check delivery"
+                            })
                         }
                     }
                     Column(Modifier.padding(12.dp)) {
@@ -213,6 +218,8 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
 
 internal fun Draft.saveLabel(state: AppState) = when {
     needsReview -> "Local copy · Review needed"
+    serverUncertain -> "Delivery unconfirmed"
+    sendStatus == "missing" -> "Delivery needs attention"
     operationId != null -> "Delivery pending"
     !state.syncDrafts && id in state.linkedDrafts -> "Draft sync paused"
     localFilesOrForward || !state.syncDrafts -> "Saved on this device"
@@ -235,15 +242,45 @@ private fun DeliveryStatus(draft: Draft, state: AppState, vm: MailViewModel) {
     Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(message, style = MaterialTheme.typography.bodyMedium)
-            if (draft.operationId != null) state.error?.let {
+            if (draft.operationId != null && state.offline) {
+                Text("You’re offline. Reconnect to check delivery. This won’t resend the message.",
+                    style = MaterialTheme.typography.bodySmall)
+            } else if (draft.operationId != null) state.error?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
-            if (missing) {
+            if (draft.serverUncertain && draft.operationId != null) {
+                UncertainDeliveryActions(draft.operationId, vm)
+            } else if (missing) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = vm::retryMissingSend) { Text("Retry send") }
-                    TextButton(onClick = vm::releaseMissingSend) { Text("Return to editing") }
+                    Button(onClick = vm::retryMissingSend, enabled = !state.offline) { Text("Retry send") }
+                    TextButton(onClick = vm::releaseMissingSend, enabled = !state.offline) { Text("Return to editing") }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun UncertainDeliveryActions(operationId: String, vm: MailViewModel) {
+    var confirmCopy by remember(operationId) { mutableStateOf<Boolean?>(null) }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextButton(onClick = { confirmCopy = true }) { Text("Make a copy") }
+        TextButton(onClick = { confirmCopy = false }) { Text("Remove local draft") }
+    }
+    val copy = confirmCopy ?: return
+    AlertDialog(
+        onDismissRequest = { confirmCopy = null },
+        title = { Text(if (copy) "Create an editable copy?" else "Remove this local draft?") },
+        text = {
+            Text(if (copy) "The original may have arrived. Check Sent or ask the recipient before sending a copy. You can still check delivery on the original draft."
+            else "The original may still arrive. Removing this draft and its attachments ends delivery checks on this device.")
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                confirmCopy = null
+                vm.reviewUncertainSend(operationId, makeCopy = copy)
+            }) { Text(if (copy) "Create copy" else "Remove") }
+        },
+        dismissButton = { TextButton(onClick = { confirmCopy = null }) { Text("Cancel") } }
+    )
 }

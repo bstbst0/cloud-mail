@@ -27,7 +27,8 @@ import kotlinx.serialization.Serializable
     val subject: String = "", val text: String = "", val html: String = "", val replyToId: Long? = null,
     val attachments: List<OutgoingAttachment> = emptyList(), val operationId: String? = null, val sendStatus: String? = null,
     val forwardOfId: Long? = null, val pendingForwardAttachments: List<Attachment> = emptyList(),
-    val needsReview: Boolean = false, val missingReply: Boolean = false
+    val needsReview: Boolean = false, val missingReply: Boolean = false,
+    val serverUncertain: Boolean = false
 ) {
     val fixedSender get() = replyToId != null || forwardOfId != null
     val localFilesOrForward get() = forwardOfId != null || attachments.isNotEmpty() || pendingForwardAttachments.isNotEmpty()
