@@ -132,19 +132,28 @@ class MailStore(private val platform: PlatformServices) {
         markChanged(prior, prior?.let { listOf(message.summary()) })
     }
 
-    fun queue(action: PendingAction, optimistic: Message) = db.transaction {
-        put("action", action.operationId, action.copy(sequence = (pending().maxOfOrNull { it.sequence } ?: 0) + 1))
-        writeMessage(optimistic)
+    fun queue(action: PendingAction, fallback: Message) = db.transaction {
+        db.cacheQueries.reserveMailboxWrite(owner)
+        val saved = message(action.messageId)
+        if (action.messageId != fallback.id || (saved != null && saved.accountId != fallback.accountId)) return@transaction
+        // A view can still hold a row removed by a reset or address revocation.
+        if ((saved == null || accounts().none { it.id == fallback.accountId }) && cursor() != null) return@transaction
+        val actions = pending()
+        if (actions.any { it.operationId == action.operationId }) return@transaction
+        put("action", action.operationId, action.copy(sequence = (actions.lastOrNull()?.sequence ?: 0) + 1))
+        writeMessage(applyAction(saved ?: fallback, action))
     }
     fun acknowledge(action: PendingAction, message: Message) = db.transaction { db.cacheQueries.remove(owner, "action", action.operationId); saveMessage(message) }
     fun dropAction(action: PendingAction) = db.cacheQueries.remove(owner, "action", action.operationId)
     fun saveMessage(message: Message) = db.transaction {
+        db.cacheQueries.reserveMailboxWrite(owner)
         var merged = if (message.deleted) message.tombstone() else message
         pending().filter { it.messageId == message.id }.forEach { merged = applyAction(merged, it) }
         writeMessage(merged)
     }
     /** The page, cursor and notification suppression state commit together. */
     fun merge(page: SyncPage, startReplay: Boolean = page.reset, trackArrivals: Boolean = false) = db.transaction {
+        db.cacheQueries.reserveMailboxWrite(owner)
         // Keep the old ownership map until revoked intentions have been removed.
         // A reset otherwise erases the only account association of queued actions.
         // Normal pages need only their own prior bodies. Scan the mailbox only
@@ -201,6 +210,7 @@ class MailStore(private val platform: PlatformServices) {
     }
 
     internal fun takeArrivals(allowed: Set<Long>): List<Message> = db.transactionWithResult {
+        db.cacheQueries.reserveMailboxWrite(owner)
         val pending = all<List<Long>>("arrival")
         if (pending.isEmpty()) return@transactionWithResult emptyList()
         val arrivals = pending.flatten().distinct().sorted().mapNotNull { id ->

@@ -3,6 +3,9 @@
 package com.cloudmail.app
 
 import android.test.InstrumentationTestCase
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /** Exercise the SDK's real CursorWindow and Keystore with a synthetic cache partition. */
 class LargeCacheTest : InstrumentationTestCase() {
@@ -44,5 +47,36 @@ class LargeCacheTest : InstrumentationTestCase() {
         cache.merge(page.copy(messages = listOf(message.copy(read = true)), cursor = "two"))
         check(cache.message(7) == message.copy(read = true))
         check(cache.cursor() == "two")
+    }
+
+    fun testConcurrentBackgroundSyncAndOfflineActions() = withCache { foreground ->
+        platform.databaseDriver().use { driver ->
+            val background = MailStore(object : PlatformServices by platform {
+                override fun databaseDriver() = driver
+            }).apply { owner = foreground.owner }
+            val accounts = listOf(Account(1, "reader@example.invalid"))
+            val original = Message(1, 1, text = "Original")
+            foreground.merge(SyncPage(listOf(original), accounts, "initial", false))
+            val start = CyclicBarrier(2)
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                for (step in 1..5) {
+                    val server = original.copy(text = "Body $step")
+                    val update = executor.submit {
+                        start.await(5, TimeUnit.SECONDS)
+                        background.merge(SyncPage(listOf(server), accounts, "$step", false))
+                    }
+                    start.await(5, TimeUnit.SECONDS)
+                    val read = step % 2 == 1
+                    foreground.queue(PendingAction("read-$step", 1, "read", read), original)
+                    update.get(10, TimeUnit.SECONDS)
+                    check(foreground.message(1) == server.copy(read = read))
+                    check(background.pending().map { it.sequence } == (1L..step.toLong()).toList())
+                }
+            } finally {
+                executor.shutdownNow()
+                executor.awaitTermination(10, TimeUnit.SECONDS)
+            }
+        }
     }
 }

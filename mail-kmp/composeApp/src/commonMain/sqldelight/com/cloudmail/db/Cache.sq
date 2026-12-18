@@ -21,6 +21,10 @@ SELECT length(payload) AS byteCount,
 FROM encrypted_entry WHERE owner = :owner AND kind = :kind AND id = :id;
 mailboxRevision:
 SELECT payload FROM encrypted_entry WHERE owner = ? AND kind = 'revision' AND id = 'mail';
+-- Reserve the SQLite writer before reading state that we are about to change.
+-- An existing token must stay valid until the mailbox really changes.
+reserveMailboxWrite:
+INSERT OR IGNORE INTO encrypted_entry(owner, kind, id, payload) VALUES (?, 'revision', 'mail', randomblob(16));
 entryIds:
 SELECT id FROM encrypted_entry WHERE owner = ? AND kind = ?;
 upsert:
