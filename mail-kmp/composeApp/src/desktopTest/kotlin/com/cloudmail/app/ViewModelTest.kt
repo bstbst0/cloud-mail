@@ -257,6 +257,89 @@ class ViewModelTest {
         vm.updateDraft(vm.state.value.composer!!.copy(text="Reply")); vm.send(); runCurrent(); assertEquals(1,sends); assertNull(vm.state.value.composer)
         vm.logout(); runCurrent(); assertNull(vm.state.value.session); assertTrue(vm.state.value.messages.isEmpty()); assertNull(platform.secret("session"))
     }
+    @Test fun revokedSenderFailureCannotUnlockOrOverwriteAnotherSend() = runTest {
+        val first = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        var accounts = listOf(Account(1, "one@example.test"), Account(2, "two@example.test"))
+        val sent = mutableListOf<SendRequest>()
+        val client = HttpClient(testEngine { request ->
+            val data = when (request.url.encodedPath.substringAfterLast('/')) {
+                "login" -> MailJson.encodeToString(Session("fixture", 1, accounts.first().email, Long.MAX_VALUE))
+                "sync" -> MailJson.encodeToString(SyncPage(emptyList(), accounts, "cursor", false))
+                "send" -> {
+                    val message = MailJson.decodeFromString<SendRequest>((request.body as io.ktor.http.content.TextContent).text)
+                    sent += message
+                    if (message.accountId == 2L) {
+                        first.await()
+                        return@testEngine respond("", HttpStatusCode.Forbidden)
+                    }
+                    second.await()
+                    MailJson.encodeToString(SendResult(message.operationId, "sent"))
+                }
+                else -> "null"
+            }
+            respond("""{"code":200,"data":$data}""")
+        })
+        val vm = newViewModel(TestPlatform(client))
+        vm.login("https://cloud.test", accounts.first().email, "fixture")
+        fun startSend() {
+            vm.compose()
+            vm.updateDraft(assertNotNull(vm.state.value.composer).copy(to = "reader@example.invalid"))
+            vm.send()
+            runCurrent()
+            assertTrue(vm.state.value.sending)
+        }
+        vm.setAccount(2)
+        startSend()
+        accounts = accounts.take(1)
+        vm.refresh()
+        runCurrent()
+        assertNull(vm.state.value.composer)
+        startSend()
+        first.complete(Unit)
+        runCurrent()
+        assertTrue(vm.state.value.sending)
+        assertNull(vm.state.value.error)
+        vm.closeComposer()
+        assertEquals(sent.last().operationId, vm.state.value.composer?.operationId)
+        assertEquals(listOf(2L, 1L), sent.map { it.accountId })
+        second.complete(Unit)
+        runCurrent()
+        assertFalse(vm.state.value.sending)
+        assertTrue(vm.state.value.drafts.isEmpty())
+        assertNull(vm.state.value.composer)
+        vm.logout()
+    }
+
+    @Test fun oldReplyDraftRestoresOriginalSenderOnOpenBeforeAnySend() = runTest {
+        val accounts = listOf(Account(1, "one@example.test"), Account(2, "two@example.test"))
+        val page = SyncPage(listOf(Message(7, 1, "sender@example.invalid")), accounts, "current", false)
+        val client = HttpClient(testEngine { request ->
+            val data = when (request.url.encodedPath.substringAfterLast('/')) {
+                "login" -> MailJson.encodeToString(Session("fixture", 1, accounts.first().email, Long.MAX_VALUE))
+                "sync" -> MailJson.encodeToString(page)
+                else -> "null"
+            }
+            respond("""{"code":200,"data":$data}""")
+        })
+        val base = TestPlatform(client)
+        val driver = base.databaseDriver()
+        val platform = object : PlatformServices by base { override fun databaseDriver() = driver }
+        val old = Draft("old-reply", 2, text = "Unsent reply", replyToId = 7)
+        val store = MailStore(platform).apply { owner = "https://cloud.test#1" }
+        store.merge(page)
+        store.saveDraft(old)
+        val vm = newViewModel(platform)
+        vm.login("https://cloud.test", accounts.first().email, "fixture")
+        vm.openDraft(old)
+        val restored = old.copy(accountId = 1)
+        assertEquals(restored, vm.state.value.composer)
+        assertEquals(restored, store.draft(old.id))
+        assertTrue(vm.state.value.error.orEmpty().contains("Reply address restored"))
+        vm.logout()
+        driver.close()
+    }
+
     @Test fun uncertainSendStaysLockedAndQueriesStatusRatherThanResending() = runTest {
         var posts=0; var gets=0
         val client=HttpClient(testEngine { request ->
@@ -264,7 +347,11 @@ class ViewModelTest {
                 request.url.encodedPath.endsWith("login") -> MailJson.encodeToString(Session("raw",1,"me@example.com",4_000_000_000))
                 request.url.encodedPath.endsWith("sync") -> MailJson.encodeToString(SyncPage(emptyList(),listOf(Account(1,"me@example.com")),"cursor",false))
                 request.method==HttpMethod.Post -> { posts++; throw java.io.IOException("lost response") }
-                request.url.encodedPath.contains("/send/") -> { gets++; MailJson.encodeToString(SendResult("id","pending")) }
+                request.url.encodedPath.contains("/send/") -> {
+                    gets++
+                    val id = request.url.encodedPath.substringAfterLast('/')
+                    MailJson.encodeToString(if (gets == 1) SendResult("unrelated", "sent") else SendResult(id, "pending"))
+                }
                 request.url.encodedPath.endsWith("logout") -> "null"
                 else -> error("Unexpected")
             }
@@ -274,6 +361,13 @@ class ViewModelTest {
         vm.compose();vm.updateDraft(vm.state.value.composer!!.copy(to="a@example.com")); vm.send(); runCurrent()
         assertEquals("uncertain",vm.state.value.composer!!.sendStatus); assertEquals(1,posts)
         vm.send(); runCurrent(); assertEquals(1,posts);assertEquals(1,gets)
+        assertEquals("uncertain", vm.state.value.composer?.sendStatus)
+        assertTrue(vm.state.value.error.orEmpty().contains("another operation"))
+        vm.checkSendStatus()
+        runCurrent()
+        assertEquals(1, posts)
+        assertEquals(2, gets)
+        assertEquals("pending", vm.state.value.composer?.sendStatus)
         vm.logout();runCurrent()
     }
     @Test fun slowOldLogoutCannotEraseANewerLogin() = runTest {
@@ -402,6 +496,12 @@ class ViewModelTest {
         assertEquals(listOf(9L), vm.state.value.messages.map { it.id })
         assertTrue(vm.state.value.error.orEmpty().contains("saved mail"))
         assertFalse(vm.state.value.offline)
+        status = HttpStatusCode.TooManyRequests
+        vm.search("Saved")
+        advanceTimeBy(2500)
+        assertEquals(6, attempts)
+        assertEquals(listOf(9L), vm.state.value.messages.map { it.id })
+        assertTrue(vm.state.value.error.orEmpty().contains("saved mail"))
         status = HttpStatusCode.Forbidden
         vm.search("Saved")
         advanceTimeBy(500)

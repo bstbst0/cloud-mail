@@ -89,14 +89,17 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                     if (pendingFiles) {
                         val count = draft.pendingForwardAttachments.size
                         Text(
-                            if (state.preparingAttachments) "Downloading original attachments ($count)"
+                            if (state.forwardLimitError != null) state.forwardLimitError
+                            else if (state.preparingAttachments) "Downloading original attachments ($count)"
                             else if (count == 1) "Couldn’t download the original attachment"
                             else "Couldn’t download all $count attachments",
                             color = if (state.preparingAttachments) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodyMedium
                         )
                         FlowRow {
-                            if (!state.preparingAttachments) TextButton(onClick = vm::prepareForwardAttachments) { Text("Retry downloads") }
+                            if (!state.preparingAttachments && state.forwardLimitError == null) {
+                                TextButton(onClick = vm::prepareForwardAttachments) { Text("Retry downloads") }
+                            }
                             TextButton(onClick = vm::omitForwardAttachments) { Text("Forward without original files") }
                         }
                     }

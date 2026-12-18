@@ -113,7 +113,8 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         currentCoroutineContext().ensureActive()
         if (error is CancellationException) throw error
         val unauthorized = error is MailException && error.code == 401
-        _state.update { it.copy(error = error.message ?: "Something went wrong. Try again.", offline = error is MailException && error.code == 0, loading = if (preserveBusy) it.loading else false, sending = if (preserveBusy) it.sending else false) }
+        _state.update { it.copy(error = error.message ?: "Something went wrong. Try again.",
+            offline = error is MailException && error.code == 0, loading = if (preserveBusy) it.loading else false) }
         if (unauthorized && _state.value.session == null) {
             _state.update { it.copy(error = "Sign-in failed. Check your email and password.") }
             return
@@ -287,7 +288,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
             _state.update { it.copy(error = "This message or sender address is no longer available.") }
             return
         }
-        _state.update { it.copy(composer = draft, sendStatus = null) }
+        _state.update { it.copy(composer = draft, sendStatus = null, forwardLimitError = null, error = null) }
         if (mode != "new") updateDraft(draft)
         if (draft.pendingForwardAttachments.isNotEmpty()) prepareForwardAttachments()
     }
@@ -297,11 +298,12 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         val draft = state.composer ?: return
         val files = draft.pendingForwardAttachments
         if (state.preparingAttachments || state.sending || draft.operationId != null || files.isEmpty()) return
-        _state.update { it.copy(preparingAttachments = true, error = null) }
+        _state.update { it.copy(preparingAttachments = true, error = null, forwardLimitError = null) }
         forwardJob = sessionScope.launch {
             try {
-                require(files.size <= 10) { "A message can contain at most 10 attachments." }
-                require(files.sumOf { it.size } <= 20 * 1024 * 1024) { "Combined attachments must be smaller than 20 MB." }
+                require(files.size + draft.attachments.size <= 10) { "This forward exceeds the 10-file limit." }
+                require(files.all { it.size in 0..MAX_ATTACHMENT_BYTES } &&
+                    files.sumOf { it.size } <= MAX_ATTACHMENT_BYTES) { "This forward exceeds the 20 MiB attachment limit." }
                 val forwarded = withContext(platform.cacheDispatcher) {
                     val prepared = mutableListOf<OutgoingAttachment>()
                     for (attachment in files) {
@@ -318,7 +320,14 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 persistDraft(current.copy(attachments = combined, pendingForwardAttachments = emptyList()))
                 _state.update { it.copy(offline = false) }
             } catch (error: Throwable) {
-                if (_state.value.composer?.id == draft.id) report(error, preserveBusy = true)
+                currentCoroutineContext().ensureActive()
+                if (_state.value.composer?.id != draft.id) return@launch
+                when {
+                    error is IllegalArgumentException -> _state.update { it.copy(forwardLimitError = error.message) }
+                    error is MailException && error.code == 413 ->
+                        _state.update { it.copy(forwardLimitError = "This forward exceeds the 20 MiB attachment limit.") }
+                    else -> report(error, preserveBusy = true)
+                }
             } finally {
                 if (isActive && _state.value.composer?.id == draft.id) {
                     _state.update { it.copy(preparingAttachments = false) }
@@ -332,7 +341,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         val draft = state.composer ?: return
         if (state.sending || draft.operationId != null || draft.pendingForwardAttachments.isEmpty()) return
         forwardJob?.cancel()
-        _state.update { it.copy(preparingAttachments = false, error = null) }
+        _state.update { it.copy(preparingAttachments = false, forwardLimitError = null, error = null) }
         persistDraft(draft.copy(pendingForwardAttachments = emptyList()))
     }
 
@@ -354,13 +363,24 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         if (state.sending || state.composer != null || state.drafts.none { it.id == draft.id }) return
         sessionScope.launch {
             try {
-                val saved = withContext(platform.cacheDispatcher) { store.draft(draft.id) } ?: return@launch
+                val (saved, original) = withContext(platform.cacheDispatcher) {
+                    val stored = store.draft(draft.id) ?: return@withContext null
+                    stored to stored.replyToId?.let { store.message(it) }
+                } ?: return@launch
                 currentCoroutineContext().ensureActive()
                 val current = _state.value
                 if (current.sending || current.composer != null || saved !in current.drafts ||
                     current.accounts.none { it.id == saved.accountId } ||
                     (current.selectedAccountId != null && current.selectedAccountId != saved.accountId)) return@launch
-                _state.update { it.copy(composer = saved, sendStatus = saved.sendStatus) }
+                // Earlier clients allowed changing the sender on a reply. Correct only unsent drafts.
+                val repairSender = saved.operationId == null && original != null && !original.deleted &&
+                    original.accountId != saved.accountId && current.accounts.any { it.id == original.accountId }
+                if (repairSender && original != null) {
+                    persistDraft(saved.copy(accountId = original.accountId))
+                    _state.update { it.copy(error = "Reply address restored to the original mailbox. Review it before sending.") }
+                } else {
+                    _state.update { it.copy(composer = saved, sendStatus = saved.sendStatus, error = null, forwardLimitError = null) }
+                }
                 if (saved.pendingForwardAttachments.isNotEmpty()) prepareForwardAttachments()
             } catch (error: Throwable) { report(error, preserveBusy = true) }
         }
@@ -391,10 +411,14 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
             catch (error: Throwable) {
                 currentCoroutineContext().ensureActive()
                 if (error is CancellationException) throw error
+                if (!isCurrentSend(draft)) {
+                    if (error is MailException && error.code == 401) report(error)
+                    return@launch
+                }
                 val definitive = error is MailException && error.code in listOf(400, 403, 404, 413, 422)
                 val saved = if (definitive) draft.copy(operationId = null, sendStatus = "failed") else draft.copy(sendStatus = "uncertain")
-                if (_state.value.composer?.id == draft.id) persistDraft(saved)
-                report(error)
+                persistDraft(saved)
+                report(error, preserveBusy = true)
             }
         }
     }
@@ -402,7 +426,24 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         if (_state.value.sending) return
         val draft = _state.value.composer ?: return
         val id = draft.operationId ?: return
-        sessionScope.launch { _state.update { it.copy(sending = true) }; try { val result = repository.sendStatus(id); currentCoroutineContext().ensureActive(); handleSendResult(draft, result) } catch (error: Throwable) { report(error) } }
+        _state.update { it.copy(sending = true, error = null) }
+        sessionScope.launch {
+            try {
+                val result = repository.sendStatus(id)
+                currentCoroutineContext().ensureActive()
+                handleSendResult(draft, result)
+            } catch (error: Throwable) {
+                currentCoroutineContext().ensureActive()
+                if (isCurrentSend(draft)) {
+                    _state.update { it.copy(sending = false) }
+                    report(error, preserveBusy = true)
+                } else if (error is MailException && error.code == 401) report(error)
+            }
+        }
+    }
+    private fun isCurrentSend(draft: Draft): Boolean {
+        val current = _state.value.composer ?: return false
+        return current.id == draft.id && current.operationId == draft.operationId
     }
     private fun persistDraft(draft: Draft, sending: Boolean = false) {
         store.saveDraft(draft)
@@ -412,7 +453,10 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }
     }
     private fun handleSendResult(draft: Draft, result: SendResult) {
-        if (_state.value.composer?.id != draft.id) return
+        if (!isCurrentSend(draft)) return
+        if (result.operationId != draft.operationId) {
+            throw MailException(502, "The delivery response belongs to another operation. Check delivery again.", transient = false)
+        }
         if (result.status == "sent") {
             store.deleteDraft(draft.id)
             _state.update { state -> state.copy(composer = null, sending = false, sendStatus = "sent",
@@ -500,7 +544,10 @@ private fun encodeAttachment(bytes: ByteArray): String = kotlin.io.encoding.Base
 @OptIn(kotlin.time.ExperimentalTime::class)
 private fun sessionExpired(session: Session): Boolean = session.expiresAt <= kotlin.time.Clock.System.now().epochSeconds
 
+private const val MAX_ATTACHMENT_BYTES = 20L * 1024 * 1024
+
 private fun validateAttachments(attachments: List<OutgoingAttachment>) {
     require(attachments.size <= 10) { "A message can contain at most 10 attachments." }
-    require(attachments.sumOf { it.size } <= 20 * 1024 * 1024) { "Combined attachments must be smaller than 20 MB." }
+    // Match the Worker's base64 budget, including the final padded block of each file.
+    require(attachments.sumOf { it.contentBase64.length * 3L / 4 } <= MAX_ATTACHMENT_BYTES) { "Attachments exceed the 20 MiB limit." }
 }

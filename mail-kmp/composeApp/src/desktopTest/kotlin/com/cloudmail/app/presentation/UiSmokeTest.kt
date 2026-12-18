@@ -76,6 +76,23 @@ class UiSmokeTest {
         onNodeWithText("Retry downloads").assertDoesNotExist()
     }
 
+    @Test fun oversizedForwardExplainsTheLimitInsteadOfOfferingAFutileRetry() = runDesktopComposeUiTest(width = 420, height = 780) {
+        val vm = MailViewModel(UiPlatform())
+        setContent { Box(Modifier.requiredSize(420.dp, 780.dp)) { TestApp(vm) } }
+        vm.login("https://fixture.example", "reader@example.com", "test-only-password")
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
+        vm.compose("forward", Message(6, 1, subject = "Large report",
+            attachments = listOf(Attachment(78, "report.pdf", "application/pdf", 21L * 1024 * 1024))))
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.forwardLimitError != null && !vm.state.value.preparingAttachments }
+        onNodeWithText("To").performTextInput("other@example.com")
+        onNodeWithText("This forward exceeds the 20 MiB attachment limit.").assertIsDisplayed()
+        onNodeWithText("Retry downloads").assertDoesNotExist()
+        onNodeWithText("Send").assertIsNotEnabled()
+        screenshot("forward-size-limit")
+        onNodeWithText("Forward without original files").performClick()
+        onNodeWithText("Send").assertIsEnabled()
+    }
+
     @Test fun searchSuggestionsAndFiltersAreKeyboardAndPointerAccessible() = runDesktopComposeUiTest(width = 960, height = 720) {
         val vm = MailViewModel(UiPlatform())
         setContent { Box(Modifier.requiredSize(960.dp, 720.dp)) { TestApp(vm) } }

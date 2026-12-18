@@ -37,7 +37,7 @@ data class AppState(
     val syncProcessed: Int = 0, val query: String = "", val loading: Boolean = false, val searching: Boolean = false, val error: String? = null, val offline: Boolean = false,
     val search: MailSearch? = null, val nextSearchPage: String? = null, val searchProblem: String? = null,
     val drafts: List<Draft> = emptyList(), val composer: Draft? = null, val sending: Boolean = false, val sendStatus: String? = null,
-    val preparingAttachments: Boolean = false,
+    val preparingAttachments: Boolean = false, val forwardLimitError: String? = null,
     val theme: String = "system", val textScale: Float = 1f, val remoteImages: Boolean = false,
     val selectedAccountId: Long? = null, val defaultAccountId: Long? = null,
     val gestureRead: String = "read", val gestureDelete: String = "delete", val syncMinutes: Int = 15,
