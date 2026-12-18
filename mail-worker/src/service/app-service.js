@@ -82,10 +82,10 @@ async function organizationReady(c) {
  return !!row;
 }
 // A negative operation removes a sparse row if its last flag is cleared.
-function organizationStatements(db, userId, messageId, operationId, {kind, value}, eligible, gate) {
+function organizationStatements(db, userId, messageId, accountId, operationId, {kind, value}, eligible, gate) {
  const important = kind === 'important';
  const target = `EXISTS(SELECT 1 FROM email WHERE email_id=? AND user_id=? AND ${eligible}) AND ${gate}`;
- const args = [messageId, userId, userId, operationId];
+ const args = [messageId, userId, accountId, userId, operationId];
  if (value) {
   const column = important ? 'important' : 'folder';
   return [db.prepare(`INSERT INTO app_mail_organization(user_id,email_id,folder,important)
@@ -286,25 +286,45 @@ const appService = {
   const organizing=['archive','spam','important'].includes(p.kind);
   if (organizing && !(await organizationReady(c))) throw new BizError('Organization is not available on this server',400);
   const owns = 'EXISTS(SELECT 1 FROM account a WHERE a.account_id=email.account_id AND a.user_id=email.user_id AND a.is_del=0)';
-  const target = await c.env.db.prepare(`SELECT type,status,is_del FROM email WHERE email_id=? AND user_id=? AND ${owns}`)
+  if (p.accountId !== undefined && (!Number.isSafeInteger(p.accountId) || p.accountId <= 0)) {
+   throw new BizError('Invalid address ID',400);
+  }
+  const target = await c.env.db.prepare(`SELECT type,status,is_del,account_id FROM email WHERE email_id=? AND user_id=? AND ${owns}`)
    .bind(messageId,userId).first();
-  if (!target || (organizing && target.status === 6)) throw new BizError('Message not found',404);
+  if (!target || (p.accountId !== undefined && target.account_id !== p.accountId) ||
+      (organizing && target.status === 6)) throw new BizError('Message not found',404);
   if (organizing && p.kind !== 'important' && target.type !== 0) throw new BizError('Only received mail can be filed',403);
+  // The address is an ownership precondition. Keep the v1 operation fingerprint
+  // so retries of an accepted pre-upgrade operation continue to converge.
   const hash=await fingerprint({messageId,kind:p.kind,value:p.value});
   const old=await c.env.db.prepare('SELECT fingerprint FROM app_action WHERE user_id=? AND operation_id=?').bind(userId,operationId).first();
   if(old&&old.fingerprint!==hash) throw new BizError('Operation ID reused with different payload',409);
   if(!old) {
    const gate='NOT EXISTS(SELECT 1 FROM app_action WHERE user_id=? AND operation_id=?)';
    if (organizing && target.is_del) throw new BizError('Message not found',404);
-   const eligible = organizing ? `${owns} AND is_del=0 AND status!=6${p.kind === 'important' ? '' : ' AND type=0'}` : owns;
+   const address = target.account_id;
+   const sameAddress = `email.account_id=? AND ${owns}`;
+   const eligible = organizing ? `${sameAddress} AND is_del=0 AND status!=6${p.kind === 'important' ? '' : ' AND type=0'}` : sameAddress;
    const statements = [];
    if (organizing) {
-    statements.push(...organizationStatements(c.env.db, userId, messageId, operationId, p, eligible, gate));
+    statements.push(...organizationStatements(c.env.db, userId, messageId, address, operationId, p, eligible, gate));
+   } else if (p.kind === 'read' || p.kind === 'delete') {
+    statements.push(c.env.db.prepare(`UPDATE email SET ${p.kind==='read'?'unread':'is_del'}=?
+     WHERE email_id=? AND user_id=? AND ${sameAddress} AND ${gate}`)
+     .bind(p.value?1:0, messageId, userId, address, userId, operationId));
+   } else if (p.value) {
+    statements.push(c.env.db.prepare(`INSERT INTO star(user_id,email_id) SELECT ?,?
+     WHERE EXISTS(SELECT 1 FROM email WHERE user_id=? AND email_id=? AND is_del=0 AND ${sameAddress})
+     AND NOT EXISTS(SELECT 1 FROM star WHERE user_id=? AND email_id=?) AND ${gate}`)
+     .bind(userId, messageId, userId, messageId, address, userId, messageId, userId, operationId));
+   } else {
+    statements.push(c.env.db.prepare(`DELETE FROM star WHERE email_id=? AND user_id=?
+     AND EXISTS(SELECT 1 FROM email WHERE email.email_id=star.email_id AND email.user_id=star.user_id AND ${sameAddress})
+     AND ${gate}`).bind(messageId, userId, address, userId, operationId));
    }
-   else if(p.kind==='read'||p.kind==='delete') statements.push(c.env.db.prepare(`UPDATE email SET ${p.kind==='read'?'unread':'is_del'}=? WHERE email_id=? AND user_id=? AND ${owns} AND ${gate}`).bind(p.value?1:0,messageId,userId,userId,operationId));
-   else if(p.value) statements.push(c.env.db.prepare(`INSERT INTO star(user_id,email_id) SELECT ?,? WHERE EXISTS(SELECT 1 FROM email WHERE user_id=? AND email_id=? AND is_del=0 AND ${owns}) AND NOT EXISTS(SELECT 1 FROM star WHERE user_id=? AND email_id=?) AND ${gate}`).bind(userId,messageId,userId,messageId,userId,messageId,userId,operationId));
-   else statements.push(c.env.db.prepare(`DELETE FROM star WHERE email_id=? AND user_id=? AND EXISTS(SELECT 1 FROM email WHERE email.email_id=star.email_id AND email.user_id=star.user_id AND ${owns}) AND ${gate}`).bind(messageId,userId,userId,operationId));
-   statements.push(c.env.db.prepare(`INSERT OR IGNORE INTO app_action(user_id,operation_id,fingerprint,created_at) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM email WHERE email_id=? AND user_id=? AND ${eligible})`).bind(userId,operationId,hash,now(),messageId,userId));
+   statements.push(c.env.db.prepare(`INSERT OR IGNORE INTO app_action(user_id,operation_id,fingerprint,created_at)
+    SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM email WHERE email_id=? AND user_id=? AND ${eligible})`)
+    .bind(userId, operationId, hash, now(), messageId, userId, address));
    await c.env.db.batch(statements);
    const saved=await c.env.db.prepare('SELECT fingerprint FROM app_action WHERE user_id=? AND operation_id=?').bind(userId,operationId).first();
    if(!saved)throw new BizError('Message not found',404);

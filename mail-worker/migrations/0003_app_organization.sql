@@ -26,7 +26,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS app_org_email_delete AFTER DELETE ON email BEGIN
  DELETE FROM app_mail_organization WHERE user_id=OLD.user_id AND email_id=OLD.email_id;
 END;
-CREATE TRIGGER IF NOT EXISTS app_org_email_transfer AFTER UPDATE OF user_id ON email
- WHEN OLD.user_id != NEW.user_id BEGIN
+CREATE TRIGGER IF NOT EXISTS app_org_email_transfer AFTER UPDATE OF user_id,account_id ON email
+ WHEN OLD.user_id IS NOT NEW.user_id OR OLD.account_id IS NOT NEW.account_id BEGIN
  DELETE FROM app_mail_organization WHERE user_id=OLD.user_id AND email_id=OLD.email_id;
 END;

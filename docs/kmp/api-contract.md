@@ -30,7 +30,7 @@ All properties present, non-null, arrays default empty. `inlineAttachments` meta
 | GET `/sync` | `cursor?`, `limit?` (positive, capped at 10), `batch?` (positive, capped at 90) | `SyncPage` |
 | GET `/messages` | `q?`, `from?`, `to?`, `cc?`, `bcc?`, `subject?`, `folder?` inbox/sent/starred/archive/spam/important, `accountId?`, `read?`, `starred?`, `important?` true/false, `hasAttachment?` true/false, `after?` ISO date, `before?` ISO date, `next?`, `limit?` | `{messages,next:String?}` |
 | GET `/messages/:id` | none | `Message` |
-| POST `/actions` | `{operationId,messageId,kind,value}` | `{operationId,message:Message}` |
+| POST `/actions` | `{operationId,messageId,accountId?,kind,value}` | `{operationId,message:Message}` |
 | POST `/send` | see below | `{operationId,status,messageId:Long?}` |
 | GET `/send/:operationId` | none | same send status |
 | POST `/send/release` | `{operationId}` | recorded status or an atomic reservation of the missing ID as `failed` |
@@ -53,6 +53,8 @@ Optional [cross-device drafts](draft-sync.md) use an active version index, singl
 Organization requires the additive migration `0003_app_organization.sql`; `SyncPage.canOrganize` reports server capability and is `false` until it is applied. Organization state is sparse in `app_mail_organization(user_id,email_id,folder,important)`: unfiled, unimportant mail has no row and behaves as folder `inbox`, important `false`. Soft delete and undo preserve filing and importance; physical removal or ownership transfer to another user drops the row inside the same transaction. Every organization write emits an atomic `app_change_log` event, so sync replays folder/important changes like any other mutation.
 
 `archive` and `spam` actions apply only to received mail (`type` 0); using them on sent mail returns 403, and unknown or unowned messages return 404, before any reservation. `true` moves the message to the requested folder (even from the other folder); `false` returns it to `inbox` only when it currently sits in that folder, otherwise it is a no-op. The `important` action is allowed on both sent and received mail and never changes the folder. All three are idempotent under their operation ID like other actions; replay returns the authoritative message. They require no additional role permission beyond mailbox ownership, matching `read`/`star`. Organization actions and organization folder/important filters return 400 when the migration is missing.
+
+Native clients bind the original positive integer `accountId` to each encrypted queued operation. The Worker checks it against the current address before processing and inside the write batch. A moved message returns 404 without reserving the ID. The operation fingerprint still covers message, kind and value so an accepted operation can be replayed after an upgrade. Older clients can omit the precondition. An older Worker ignores it, so upgrade the Worker first for cross-address replay protection.
 
 Filing, stars and importance are independent. New filing or importance actions for a deleted message return 404. Restore it first. Replaying an already accepted operation returns the current state, including a tombstone after deletion.
 

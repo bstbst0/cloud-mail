@@ -191,6 +191,36 @@ describe('D1 transactional sync and offline action reconciliation', () => {
   await request('/app/v1/actions',tokens[1],'POST',action('delete',false,11,'fixture-undo'));
   expect((await request('/app/v1/messages/11',tokens[1])).data.deleted).toBe(false);
  });
+ it('rejects stale offline operations after a message moves between a user’s addresses',async () => {
+  await env.db.prepare("INSERT INTO account(account_id,email,name,user_id) VALUES (3,'second@example.com','Second',1)").run();
+  const post = payload => request('/app/v1/actions',tokens[1],'POST',payload);
+  const mark = action('important',true);
+  expect((await post({...mark,accountId:1})).data.message.important).toBe(true);
+  await env.db.prepare('UPDATE email SET account_id=3 WHERE email_id=11').run();
+  for (const kind of ['read','star','archive','spam','important','delete']) {
+   expect((await post({...action(kind,true,11,`old-address-${kind}`),accountId:1})).code).toBe(404);
+  }
+  expect(await env.db.prepare("SELECT 1 FROM app_action WHERE operation_id LIKE 'old-address-%'").first()).toBeNull();
+  const message = (await request('/app/v1/messages/11',tokens[1])).data;
+  expect(message).toMatchObject({accountId:3,folder:'inbox',read:false,starred:false,important:false,deleted:false});
+  expect((await post({...action('star',true,11,'old-address-star'),accountId:3})).data.message.starred).toBe(true);
+  expect((await post({...mark,accountId:1})).code).toBe(404);
+ });
+
+ it('treats address as an ownership precondition when upgrading an in-flight operation',async () => {
+  const post = payload => request('/app/v1/actions',tokens[1],'POST',payload);
+  const payload = action('read',true);
+  for (const accountId of ['1',0,-1,1.1,true,null]) {
+   expect((await post({...payload,accountId})).code).toBe(400);
+  }
+  expect((await post(payload)).code).toBe(200);
+  const top = () => env.db.prepare('SELECT MAX(seq) AS seq FROM app_change_log').first('seq');
+  const before = await top();
+  expect((await post({...payload,accountId:1})).code).toBe(200);
+  expect(await top()).toBe(before);
+  expect((await post({...payload,accountId:1,value:false})).code).toBe(409);
+ });
+
  it('serializes concurrent identical action replay and rejects a concurrent changed payload',async () => {
   const responses=await Promise.all([request('/app/v1/actions',tokens[1],'POST',action('read',true)),request('/app/v1/actions',tokens[1],'POST',action('read',true)),request('/app/v1/actions',tokens[1],'POST',action('read',false))]);
   expect(responses.filter(x=>x.code===200).length).toBeGreaterThanOrEqual(1); expect(responses.filter(x=>x.code===409).length).toBeGreaterThanOrEqual(1);
