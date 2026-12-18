@@ -5,6 +5,7 @@ import userService from './user-service';
 import emailService from './email-service';
 import permService from './perm-service';
 import attachmentAccess from './attachment-access-service';
+import base64Utils from '../utils/base64-utils';
 import {parseHTML} from 'linkedom';
 
 const TTL = 30 * 24 * 60 * 60;
@@ -207,7 +208,7 @@ const appService = {
   const attachments=p.attachments||[];
   if(!Array.isArray(attachments)||attachments.length>10)throw new BizError('Too many attachments',413);
   let size=0;
-  for(const a of attachments) {if(typeof a.name!=='string'||!a.name||a.name.length>255||/[\\/\x00-\x1f\x7f]/.test(a.name)||typeof a.mimeType!=='string'||!/^[-\w.+]+\/[-\w.+]+$/.test(a.mimeType)||typeof a.contentBase64!=='string'||! /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(a.contentBase64))throw new BizError('Invalid attachment',400);size+=a.contentBase64.length*3/4;}
+  for(const a of attachments) {if(typeof a.name!=='string'||!a.name||a.name.length>255||/[\\/\x00-\x1f\x7f]/.test(a.name)||typeof a.mimeType!=='string'||!/^[-\w.+]+\/[-\w.+]+$/.test(a.mimeType)||typeof a.contentBase64!=='string'||!base64Utils.isValidBase64(a.contentBase64))throw new BizError('Invalid attachment',400);size+=a.contentBase64.length*3/4;}
   if(size>20*1024*1024)throw new BizError('Attachments exceed 20 MiB',413);
   const hash=await fingerprint({accountId,to:p.to,cc:p.cc||[],bcc:p.bcc||[],subject:p.subject,text:p.text,html:p.html,replyToId:p.replyToId||null,attachments});
   const claim=await c.env.db.prepare("INSERT OR IGNORE INTO app_send_operation(user_id,operation_id,fingerprint,status,created_at) VALUES(?,?,?,'pending',?)").bind(userId,operationId,hash,now()).run();

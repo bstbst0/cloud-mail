@@ -7,6 +7,7 @@ import settingService from './setting-service';
 import accountService from './account-service';
 import BizError from '../error/biz-error';
 import emailUtils from '../utils/email-utils';
+import base64Utils from '../utils/base64-utils';
 import { Resend } from 'resend';
 import attService from './att-service';
 import { parseHTML } from 'linkedom';
@@ -174,7 +175,7 @@ const emailService = {
         if(!Array.isArray(attachments)||attachments.length>10)throw new BizError('Too many attachments',413);
         let attachmentBytes=0;
         for(const a of attachments) {
-         if(typeof a.filename!=='string'||!a.filename||a.filename.length>255||/[\\/\x00-\x1f\x7f]/.test(a.filename)||typeof a.content!=='string'||!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(a.content))throw new BizError('Invalid attachment',400);
+         if(typeof a.filename!=='string'||!a.filename||a.filename.length>255||/[\\/\x00-\x1f\x7f]/.test(a.filename)||typeof a.content!=='string'||!base64Utils.isValidBase64(a.content))throw new BizError('Invalid attachment',400);
          attachmentBytes+=a.content.length*3/4;
         }
         if(attachmentBytes>20*1024*1024)throw new BizError('Attachments exceed 20 MiB',413);
