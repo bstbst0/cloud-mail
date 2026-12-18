@@ -71,11 +71,17 @@ const appService = {
   const user = await userService.selectByEmailIncludeDel(c,email);
   if(!user||user.isDel||user.status||!await cryptoUtils.verifyPassword(password,user.salt,user.password)) throw new BizError('Invalid credentials',401);
   const tokenId = crypto.randomUUID(), expiresAt = now()+TTL;
-  await c.env.db.batch([
+  // Recheck the verified credential at insertion so a concurrent reset cannot issue a stale session.
+  const [issued] = await c.env.db.batch([
+   c.env.db.prepare(`INSERT INTO app_session(token,user_id,expires_at,created_at)
+    SELECT ?,user_id,?,? FROM user WHERE user_id=? AND password=? AND salt=? AND is_del=0 AND status=0`)
+    .bind(tokenId,expiresAt,now(),user.userId,user.password,user.salt),
    c.env.db.prepare('DELETE FROM app_session WHERE user_id=? AND expires_at<=?').bind(user.userId,now()),
-   c.env.db.prepare('DELETE FROM app_session WHERE token IN (SELECT token FROM app_session WHERE user_id=? ORDER BY created_at DESC,token DESC LIMIT -1 OFFSET 19)').bind(user.userId),
-   c.env.db.prepare('INSERT INTO app_session(token,user_id,expires_at,created_at) VALUES(?,?,?,?)').bind(tokenId,user.userId,expiresAt,now())
+   c.env.db.prepare(`DELETE FROM app_session WHERE EXISTS(SELECT 1 FROM app_session WHERE token=?)
+    AND token IN (SELECT token FROM app_session WHERE user_id=? AND token<>?
+    ORDER BY created_at DESC,token DESC LIMIT -1 OFFSET 19)`).bind(tokenId,user.userId,tokenId)
   ]);
+  if (issued.meta.changes !== 1) throw new BizError('Invalid credentials',401);
   const token = await jwtUtils.generateToken(c,{scope:'app-v1',userId:user.userId,token:tokenId},TTL);
   return {token,userId:user.userId,email:user.email,expiresAt};
  },
