@@ -57,6 +57,7 @@ describe('Opt-in batched native sync transport', () => {
   for (const page of batched.pages.slice(2)) {
    const large = page.messages.some(m => bodyBytes(m) > 16 * 1024);
    if (page.messages.length > 5) {
+    expect(page.bytes).toBeLessThanOrEqual(256 * 1024);
     expect(large).toBe(false);
     expect(page.messages.reduce((sum, m) => sum + bodyBytes(m), 0)).toBeLessThanOrEqual(256 * 1024);
    }
