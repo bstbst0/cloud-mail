@@ -13,7 +13,8 @@ val MailJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 class MailException(
     val code: Int,
     message: String,
-    val transient: Boolean = code == 0 || code == 429 || code in 500..599
+    val transient: Boolean = code == 0 || code == 429 || code in 500..599,
+    val reason: String? = null
 ) : Exception(message)
 @Serializable private data class Envelope<T>(val code: Int, val message: String = "", val data: T? = null)
 @Serializable private data class LoginRequest(val email: String, val password: String)
@@ -43,8 +44,17 @@ class ApiClient(val client: HttpClient, private val server: String, private val 
                 if (method == HttpMethod.Get && attempt++ < 2) { delay(250L shl attempt); continue }
                 throw MailException(0, "Cannot reach the server. Your offline data remains available.")
             }
-            if (method == HttpMethod.Get && response.status.value in listOf(429, 502, 503, 504) && attempt++ < 2) { response.bodyAsChannel().cancel(null); delay(retryDelay(response, attempt)); continue }
-            if (response.status.value !in 200..299) throw MailException(response.status.value, when (response.status.value) { 401 -> "Session expired. Sign in again."; 403 -> "You do not have permission for this operation."; else -> "Server request failed (${response.status.value})." })
+            val retryRead = method == HttpMethod.Get && response.status.value in listOf(429, 502, 503, 504)
+            val retryDraft = path.startsWith("drafts/") && response.status.value == 429
+            if ((retryRead || retryDraft) && attempt++ < 2) { response.bodyAsChannel().cancel(null); delay(retryDelay(response, attempt)); continue }
+            if (!response.status.isSuccess()) {
+                val message = when (response.status.value) {
+                    401 -> "Session expired. Sign in again."
+                    403 -> "You do not have permission for this operation."
+                    else -> "Server request failed (${response.status.value})."
+                }
+                throw MailException(response.status.value, message, reason = response.headers["X-Cloud-Mail-Error"])
+            }
             val envelope = try { MailJson.decodeFromString<Envelope<T>>(response.bodyAsText()) } catch (e: Exception) { if(e is kotlinx.coroutines.CancellationException) throw e; throw MailException(500, "The server returned an incompatible response.", transient = false) }
             if (envelope.code != 200) throw MailException(envelope.code, envelope.message.take(250))
             if (envelope.data == null && allowEmpty) return kotlinx.serialization.json.JsonNull as T
@@ -60,6 +70,14 @@ class ApiClient(val client: HttpClient, private val server: String, private val 
     suspend fun sendStatus(id: String) = request<SendResult>(HttpMethod.Get, "send/${id.encodeURLPathPart()}")
     suspend fun releaseSend(id: String) = request<SendResult>(
         HttpMethod.Post, "send/release", MailJson.encodeToString(mapOf("operationId" to id))
+    )
+    internal suspend fun draftIndex() = request<DraftIndex>(HttpMethod.Get, "drafts?view=active")
+    internal suspend fun draft(id: String) = request<DraftRecord>(HttpMethod.Get, "drafts/${id.encodeURLPathPart()}")
+    internal suspend fun putDraft(change: PutDraft) = request<DraftRecord>(
+        HttpMethod.Put, "drafts/${change.draft.id.encodeURLPathPart()}", MailJson.encodeToString(change)
+    )
+    internal suspend fun deleteDraft(id: String, change: DeleteDraft) = request<DraftRecord>(
+        HttpMethod.Delete, "drafts/${id.encodeURLPathPart()}", MailJson.encodeToString(change)
     )
     suspend fun searchPage(filters: MailSearch, cursor: String? = null): MessagePage {
         val parameters = parameters {

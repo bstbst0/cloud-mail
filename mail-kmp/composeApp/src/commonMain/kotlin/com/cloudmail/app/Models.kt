@@ -26,17 +26,21 @@ import kotlinx.serialization.Serializable
     val id: String, val accountId: Long, val to: String = "", val cc: String = "", val bcc: String = "",
     val subject: String = "", val text: String = "", val html: String = "", val replyToId: Long? = null,
     val attachments: List<OutgoingAttachment> = emptyList(), val operationId: String? = null, val sendStatus: String? = null,
-    val forwardOfId: Long? = null, val pendingForwardAttachments: List<Attachment> = emptyList()
+    val forwardOfId: Long? = null, val pendingForwardAttachments: List<Attachment> = emptyList(),
+    val needsReview: Boolean = false, val missingReply: Boolean = false
 ) {
     val fixedSender get() = replyToId != null || forwardOfId != null
+    val localFilesOrForward get() = forwardOfId != null || attachments.isNotEmpty() || pendingForwardAttachments.isNotEmpty()
 }
-@Serializable data class Settings(val preferHtml: Boolean = true, val dynamicColor: Boolean = true, val theme: String = "system", val textScale: Float = 1f, val remoteImages: Boolean = false, val defaultAccountId: Long? = null, val gestureRead: String = "read", val gestureDelete: String = "delete", val syncMinutes: Int = 15)
+@Serializable data class Settings(val preferHtml: Boolean = true, val dynamicColor: Boolean = true, val theme: String = "system", val textScale: Float = 1f, val remoteImages: Boolean = false, val defaultAccountId: Long? = null, val gestureRead: String = "read", val gestureDelete: String = "delete", val syncMinutes: Int = 15, val syncDrafts: Boolean = false)
 data class AppState(
     val serverUrl: String = "", val session: Session? = null, val accounts: List<Account> = emptyList(),
     val messages: List<Message> = emptyList(), val selected: Message? = null, val folder: String = "inbox",
     val syncProcessed: Int = 0, val query: String = "", val loading: Boolean = false, val searching: Boolean = false, val error: String? = null, val offline: Boolean = false,
     val search: MailSearch? = null, val nextSearchPage: String? = null, val searchProblem: String? = null,
     val drafts: List<Draft> = emptyList(), val composer: Draft? = null, val sending: Boolean = false, val sendStatus: String? = null,
+    val syncDrafts: Boolean = false, val syncingDrafts: Boolean = false, val draftSyncError: String? = null,
+    val linkedDrafts: Set<String> = emptySet(), val syncedDrafts: Set<String> = emptySet(),
     val preparingAttachments: Boolean = false, val forwardLimitError: String? = null,
     val theme: String = "system", val textScale: Float = 1f, val remoteImages: Boolean = false,
     val selectedAccountId: Long? = null, val defaultAccountId: Long? = null,

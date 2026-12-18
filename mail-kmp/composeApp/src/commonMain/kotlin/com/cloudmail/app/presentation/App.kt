@@ -283,9 +283,13 @@ private fun AppState.visibleDrafts() =
 @Composable
 private fun DraftList(state: AppState, vm: MailViewModel) {
     val drafts = state.visibleDrafts()
-    if (drafts.isEmpty()) EmptyPane("No saved drafts", "Start a message to save it here.", Icons.Default.Edit)
-    else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { Text("Drafts", style = MaterialTheme.typography.headlineSmall); Text("Saved on this device", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    state.draftSyncError?.let { StatusBanner(it, true, vm::syncDraftsNow) }
+    if (state.syncingDrafts) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (drafts.isEmpty()) {
+        if (!state.syncingDrafts && state.draftSyncError == null) EmptyPane("No saved drafts", "Start a message to save it here.", Icons.Default.Edit)
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items(drafts, key = { it.id }) { draft ->
             OutlinedCard(onClick = { vm.openDraft(draft) }, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -298,6 +302,8 @@ private fun DraftList(state: AppState, vm: MailViewModel) {
                     Text("To: ${draft.to.ifBlank { "No recipients yet" }}", style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(draft.text.take(180), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (draft.operationId != null) Text("Delivery status: ${draft.sendStatus ?: "pending"} · Open to check", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+                    else Text(draft.saveLabel(state), style = MaterialTheme.typography.labelMedium,
+                        color = if (draft.needsReview) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
                     if (draft.attachments.isNotEmpty()) Text("${draft.attachments.size} attachments", style = MaterialTheme.typography.labelSmall)
                 }
             }

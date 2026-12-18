@@ -28,6 +28,10 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     private var cacheJob: Job? = null
     private val publicationLock = Mutex()
     private var forwardJob: Job? = null
+    private lateinit var draftSync: DraftSync
+    private var draftSyncJob: Job? = null
+    private var draftTimer: Job? = null
+    private var draftSyncRequested = false
     init {
         val server = platform.secret("server") ?: platform.defaultServerUrl
         val session = platform.secret("session")?.let { runCatching { MailJson.decodeFromString<Session>(it) }.getOrNull() }
@@ -47,7 +51,10 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     private fun attach(server: String, session: Session) {
         store.owner = "$server#${session.userId}"
         _state.update { it.copy(serverUrl = server, session = session) }
-        api = ApiClient(httpClient, server) { session.token }
+        val client = ApiClient(httpClient, server) { session.token }
+        api = client
+        draftSync = DraftSync(store, client, platform::randomId) { _state.value.composer?.id }
+        draftSyncRequested = false
         startPolling()
     }
     private fun startPolling() {
@@ -80,6 +87,9 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 (address == null || it.accountId == address) && it.inFolder(snapshot.folder)
         }.sortedWith(compareByDescending<Message> { it.receivedAt }.thenByDescending { it.id })
         val drafts = store.drafts().filter { it.accountId in allowed }
+        val links = store.draftLinks().filter { it.accountId in allowed }
+        val linkedIds = links.map { it.localId }.toSet()
+        val syncedIds = links.filter { !it.dirty && it.deleteId == null }.map { it.localId }.toSet()
         currentCoroutineContext().ensureActive()
         if (store.generation != generation || _state.value.session == null) return
         _state.update { old ->
@@ -89,10 +99,20 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 old.messages.mapNotNull { cached[it.id] }.filter { it.accountId in allowed && search.matchesFields(it) }
             }
             val detail = old.selected?.takeIf { it.accountId in allowed && cached[it.id]?.deleted == false }
-            val composer = old.composer?.takeIf { it.accountId in allowed }
+            val freshDrafts = old.drafts === snapshot.drafts
+            val composer = old.composer?.takeIf { it.accountId in allowed }?.let { active ->
+                val review = drafts.firstOrNull { it.id == active.id && it.needsReview }
+                if (freshDrafts && review != null) active.copy(needsReview = true, missingReply = review.missingReply)
+                else active
+            }
             old.copy(
                 // A save or discard publishes a new list while this cache read can still be in flight.
-                drafts = if (old.drafts === snapshot.drafts) drafts else old.drafts.filter { it.accountId in allowed },
+                drafts = if (freshDrafts) drafts else old.drafts.filter { it.accountId in allowed },
+                linkedDrafts = if (freshDrafts) linkedIds else old.linkedDrafts,
+                syncedDrafts = if (freshDrafts) syncedIds else old.syncedDrafts,
+                syncDrafts = if (old.syncDrafts == snapshot.syncDrafts) settings.syncDrafts else old.syncDrafts,
+                error = if (old.composer != null && composer == null)
+                    "This sender address is no longer available. Its local drafts were removed." else old.error,
                 composer = composer, sending = old.sending && composer != null,
                 preparingAttachments = old.preparingAttachments && composer != null,
                 selectedAccountId = address,
@@ -165,6 +185,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                     publishCacheNow()
                     if (!initial) platform.notifyMail(arrived)
                     _state.update { it.copy(loading = false, offline = false) }
+                    syncDraftsNow()
                 } catch (error: Throwable) {
                     currentCoroutineContext().ensureActive()
                     try { publishCacheNow() } catch (cacheError: Throwable) {
@@ -176,6 +197,64 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }
     }
     fun clearError() { _state.update { it.copy(error = null) } }
+
+    fun setDraftSync(enabled: Boolean) {
+        if (_state.value.session == null) return
+        store.saveSettings(store.settings().copy(syncDrafts = enabled))
+        draftTimer?.cancel()
+        draftSyncJob?.cancel()
+        _state.update { it.copy(syncDrafts = enabled, syncingDrafts = false, draftSyncError = null) }
+        if (enabled) syncDraftsNow()
+    }
+
+    private fun scheduleDraftSync(waitMs: Long = 2_500) {
+        if (!_state.value.syncDrafts) return
+        draftTimer?.cancel()
+        draftTimer = sessionScope.launch {
+            delay(waitMs)
+            syncDraftsNow()
+        }
+    }
+
+    fun syncDraftsNow() {
+        if (!_state.value.syncDrafts || _state.value.session == null) return
+        if (draftSyncJob?.isActive == true) {
+            draftSyncRequested = true
+            return
+        }
+        draftSyncRequested = false
+        draftSyncJob = sessionScope.launch {
+            _state.update { it.copy(syncingDrafts = true, draftSyncError = null) }
+            try {
+                val more = draftSync.sync()
+                publishCacheNow()
+                if (more) scheduleDraftSync(15_000)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                currentCoroutineContext().ensureActive()
+                if (error is MailException && error.code == 401) {
+                    report(error, preserveBusy = true)
+                    return@launch
+                }
+                val message = when ((error as? MailException)?.code) {
+                    400 -> "Some draft text cannot be saved on this server."
+                    403 -> "This account cannot sync drafts."
+                    404 -> "Draft sync is unavailable for this server or address."
+                    413 -> "Draft storage is full or a draft exceeds 256 KiB."
+                    429 -> "Draft sync is busy. It will retry shortly."
+                    else -> "Couldn’t sync drafts. Your edits are saved on this device."
+                }
+                _state.update { it.copy(draftSyncError = message) }
+                if (error is MailException && error.transient) scheduleDraftSync(60_000)
+                publishCacheNow()
+            } finally {
+                if (isActive) {
+                    _state.update { it.copy(syncingDrafts = false) }
+                    if (draftSyncRequested) scheduleDraftSync()
+                }
+            }
+        }
+    }
     private fun changeMailbox(folder: String, accountId: Long?) {
         searchGeneration++
         searchJob?.cancel()
@@ -359,7 +438,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         if (current.session == null || active.id != draft.id ||
             current.accounts.none { it.id == draft.accountId } || current.sending ||
             active.operationId != null || draft.operationId != null ||
-            active.replyToId != draft.replyToId || active.forwardOfId != draft.forwardOfId ||
+            active.needsReview != draft.needsReview || active.replyToId != draft.replyToId || active.forwardOfId != draft.forwardOfId ||
             active.pendingForwardAttachments != draft.pendingForwardAttachments ||
             (active.fixedSender && active.accountId != draft.accountId)) return
         try { validateAttachments(draft.attachments) }
@@ -383,7 +462,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 // Earlier clients allowed changing the sender on a reply. Correct only unsent drafts.
                 val repairSender = saved.operationId == null && original != null && !original.deleted &&
                     original.accountId != saved.accountId && current.accounts.any { it.id == original.accountId }
-                if (repairSender && original != null) {
+                if (repairSender) {
                     persistDraft(saved.copy(accountId = original.accountId))
                     _state.update { it.copy(error = "Reply address restored to the original mailbox. Review it before sending.") }
                 } else {
@@ -398,23 +477,50 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         forwardJob?.cancel()
         _state.update { it.copy(composer = null, sendStatus = null, preparingAttachments = false) }
     }
+    fun keepDraftCopy() {
+        val state = _state.value
+        val draft = state.composer ?: return
+        if (state.sending || !draft.needsReview || draft.operationId != null) return
+        persistDraft(draft.copy(needsReview = false, missingReply = false,
+            replyToId = draft.replyToId.takeUnless { draft.missingReply }))
+    }
     fun discardDraft() {
         val draft = _state.value.composer ?: return
         if (_state.value.sending || draft.operationId != null) return
         forwardJob?.cancel()
-        store.deleteDraft(draft.id)
+        store.discardDraft(draft.id)
         _state.update { state -> state.copy(composer = null, sendStatus = null, preparingAttachments = false,
             drafts = state.drafts.filterNot { it.id == draft.id }) }
+        scheduleDraftSync()
     }
     fun send() {
         val original = _state.value.composer ?: return
         if (_state.value.sending || _state.value.preparingAttachments || original.pendingForwardAttachments.isNotEmpty()) return
         if (original.operationId != null) { checkSendStatus(); return }
+        if (original.needsReview || _state.value.offline) return
+        if (!_state.value.syncDrafts && store.draftLink(original.id) != null) {
+            _state.update { it.copy(error = "Resume draft sync in Settings to check the latest version before sending.") }
+            return
+        }
         if (original.to.isBlank()) { _state.update { it.copy(error = "Add at least one recipient.") }; return }
         try { validateAttachments(original.attachments) } catch (error: IllegalArgumentException) { _state.update { it.copy(error = error.message) }; return }
-        val draft = original.copy(operationId = platform.randomId(), sendStatus = "pending")
-        persistDraft(draft, sending = true)
+        _state.update { it.copy(sending = true, error = null) }
         sessionScope.launch {
+            val draft = try {
+                if (_state.value.syncDrafts) draftSync.prepareSend(original)
+                else original.copy(operationId = platform.randomId(), sendStatus = "pending")
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (_state.value.composer?.id == original.id) {
+                    _state.update { it.copy(sending = false) }
+                    publishCacheNow()
+                    report(error, preserveBusy = true)
+                    syncDraftsNow()
+                } else if (error is MailException && error.code == 401) report(error)
+                return@launch
+            }
+            if (_state.value.composer?.id != original.id) return@launch
+            persistDraft(draft, sending = true)
             try { val result = repository.send(draft); currentCoroutineContext().ensureActive(); handleSendResult(draft, result) }
             catch (error: Throwable) {
                 currentCoroutineContext().ensureActive()
@@ -478,8 +584,10 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         store.saveDraft(draft)
         _state.update { state ->
             state.copy(composer = draft, sending = sending, sendStatus = draft.sendStatus,
+                syncedDrafts = state.syncedDrafts - draft.id,
                 drafts = listOf(draft) + state.drafts.filterNot { it.id == draft.id })
         }
+        if (draft.operationId == null && !draft.needsReview) scheduleDraftSync()
     }
     private fun handleSendResult(draft: Draft, result: SendResult) {
         if (!isCurrentSend(draft)) return

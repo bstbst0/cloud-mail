@@ -86,6 +86,57 @@ class WorkerHttpIntegrationTest {
             otherRepository.sync()
             assertTrue(otherStore.messages().first { it.id == 11L }.let { it.read && it.starred })
 
+            if (staged == null) {
+                // The local fixture includes the draft migration. Existing staging may still be v1.
+                val localDraft = Draft(UUID.randomUUID().toString(), 1, to = "user2@example.com",
+                    subject = "Draft from device one", text = "Draft body", html = "<b>Draft body</b>", replyToId = 11)
+                store.saveSettings(Settings(syncDrafts = true))
+                otherStore.saveSettings(Settings(syncDrafts = true))
+                store.saveDraft(localDraft)
+                fun id() = UUID.randomUUID().toString()
+                val activeIndex = firstApi.draftIndex()
+                val badReply = localDraft.copy(replyToId = 21).bodyFor(activeIndex.createPrefix + id())
+                val missing = assertFailsWith<MailException> { firstApi.putDraft(PutDraft(badReply, 0, id())) }
+                assertEquals(404, missing.code)
+                assertEquals("draft_target_missing", missing.reason)
+                val invalidId = "d2_${activeIndex.epoch}_99999999_${id()}"
+                val expired = assertFailsWith<MailException> {
+                    firstApi.putDraft(PutDraft(localDraft.bodyFor(invalidId), 0, id()))
+                }
+                assertEquals(409, expired.code)
+                assertEquals("draft_generation_expired", expired.reason)
+                val one = DraftSync(store, firstApi, ::id)
+                val two = DraftSync(otherStore, secondApi, ::id)
+                one.sync()
+                val remoteId = assertNotNull(store.draftLink(localDraft.id)).remoteId
+                assertTrue(remoteId.startsWith(firstApi.draftIndex().createPrefix))
+                assertEquals(404, assertFailsWith<MailException> { recipientApi.draft(remoteId) }.code)
+                two.sync()
+                val secondCopy = otherStore.drafts().single { otherStore.draftLink(it.id)?.remoteId == remoteId }
+                assertEquals(localDraft.copy(id = secondCopy.id), secondCopy)
+                val changed = secondCopy.copy(subject = "Edited from device two")
+                otherStore.saveDraft(changed)
+                two.sync()
+                one.sync()
+                val updated = assertNotNull(store.draft(localDraft.id))
+                assertEquals(changed.subject, updated.subject)
+                val claimed = one.prepareSend(updated)
+                assertEquals(claimed, store.draft(updated.id))
+                assertTrue(secondApi.draft(remoteId).deleted)
+                assertEquals(409, assertFailsWith<MailException> { two.prepareSend(changed) }.code)
+                assertTrue(otherStore.draft(changed.id)!!.needsReview)
+                assertNull(otherStore.draft(changed.id)!!.operationId)
+                val delivery = repository.send(claimed)
+                assertEquals("sent", delivery.status)
+                assertEquals(claimed.operationId, delivery.operationId)
+                assertEquals(delivery, repository.sendStatus(delivery.operationId))
+                store.deleteDraft(claimed.id)
+                otherStore.discardDraft(changed.id)
+                one.sync()
+                two.sync()
+                assertTrue(firstApi.draftIndex().drafts.none { it.id == remoteId })
+            }
+
             val subject = "Native HTTP E2E ${UUID.randomUUID()}"
             val request = SendRequest(UUID.randomUUID().toString(), 1, listOf("user2@example.com"), emptyList(), emptyList(), subject,
                 "An internal synthetic message", "<p>An internal synthetic message</p>", 11,
