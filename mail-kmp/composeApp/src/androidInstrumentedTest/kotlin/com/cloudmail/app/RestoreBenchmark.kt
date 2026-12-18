@@ -16,21 +16,18 @@ class RestoreBenchmark : InstrumentationTestCase() {
         val platform = AndroidPlatform(instrumentation.targetContext)
         val accounts = listOf(Account(1, "reader@example.invalid"))
         val body = "Synthetic message body. ".repeat(40)
-        for (size in listOf(100, 1_000, 10_000)) for (grouped in listOf(false, true)) {
+        for (size in listOf(100, 1_000, 10_000)) for (grouped in listOf(true, false)) {
             val partition = "https://fixture.invalid#${platform.randomId()}"
             val label = "size=$size grouped=$grouped"
             var decryptions = 0
             var encryptedBytes = 0L
-            var onFirstRead: (() -> Unit)? = null
-            fun withStore(block: (MailStore) -> Unit) {
+            fun withStore(firstRead: CountDownLatch? = null, block: (MailStore) -> Unit) {
                 platform.databaseDriver().use { driver ->
                     val measured = object : PlatformServices by platform {
                         override val persistMailboxPreviews = grouped
                         override fun databaseDriver() = driver
                         override fun decrypt(bytes: ByteArray): ByteArray {
-                            decryptions++
-                            onFirstRead?.invoke()
-                            onFirstRead = null
+                            if (firstRead == null) decryptions++ else firstRead.countDown()
                             return platform.decrypt(bytes)
                         }
                         override fun encrypt(bytes: ByteArray): ByteArray {
@@ -76,7 +73,8 @@ class RestoreBenchmark : InstrumentationTestCase() {
                     }
                 }
                 withStore { writer ->
-                    val target = checkNotNull(writer.message(size.toLong()))
+                    // Exercise a full preview group, even when the final batch is short.
+                    val target = checkNotNull(writer.message(1))
                     check(writer.mailbox().size == size)
                     val times = (1..11).map { step ->
                         val starred = step % 2 == 1
@@ -90,27 +88,32 @@ class RestoreBenchmark : InstrumentationTestCase() {
                     }.sorted()
                     Log.i("MailRestore", "$label starMedianMs=${times[5]} starMaxMs=${times.last()}")
                 }
-                withStore { reader -> check(reader.mailbox().getValue(size.toLong()).starred) }
+                withStore { reader -> check(reader.mailbox().getValue(1).starred) }
                 if (size >= 1_000) withStore { writer ->
                     check(writer.cursor() == size.toString())
+                    val target = checkNotNull(writer.message(2))
+                    val action = PendingAction("concurrent-star", target.id, "star", true)
                     val firstRead = CountDownLatch(1)
                     val executor = Executors.newSingleThreadExecutor()
                     try {
-                        onFirstRead = { firstRead.countDown() }
-                        val write = executor.submit<Long> {
+                        val write = executor.submit<Pair<Long, Long>> {
                             check(firstRead.await(30, TimeUnit.SECONDS))
                             val started = SystemClock.elapsedRealtime()
                             writer.saveSettings(Settings(theme = "dark"))
-                            SystemClock.elapsedRealtime() - started
+                            val starStarted = SystemClock.elapsedRealtime()
+                            writer.queue(action, target)
+                            writer.acknowledge(action, target.copy(starred = true))
+                            (starStarted - started) to (SystemClock.elapsedRealtime() - starStarted)
                         }
-                        withStore { reader ->
+                        withStore(firstRead) { reader ->
                             val started = SystemClock.elapsedRealtime()
-                            check(reader.summaries().size == size)
+                            val rows = reader.summaries()
                             val elapsed = SystemClock.elapsedRealtime() - started
-                            val wait = runCatching { write.get(30, TimeUnit.SECONDS) }
-                            Log.i("MailRestore", "$label scanMs=$elapsed writerMs=${wait.getOrNull()} " +
-                                "failure=${wait.exceptionOrNull()?.cause?.javaClass?.simpleName}")
-                            check(wait.isSuccess && writer.settings().theme == "dark")
+                            val (settingsMs, starMs) = write.get(30, TimeUnit.SECONDS)
+                            Log.i("MailRestore", "$label scanMs=$elapsed writerMs=$settingsMs concurrentStarMs=$starMs")
+                            check(rows.size == size && rows.single { it.id == target.id }.starred)
+                            check(writer.settings().theme == "dark" && writer.pending().isEmpty())
+                            check(reader.mailbox().getValue(target.id).starred)
                         }
                     } finally {
                         executor.shutdownNow()
