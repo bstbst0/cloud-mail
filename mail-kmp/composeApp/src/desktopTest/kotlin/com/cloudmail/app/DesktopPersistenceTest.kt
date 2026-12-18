@@ -10,6 +10,62 @@ import java.util.concurrent.TimeUnit
 import kotlin.test.*
 
 class DesktopPersistenceTest {
+    @Test fun legacyScanDetectsLogoutAndRepeatedResetsNeverMixRows() {
+        val directory = Files.createTempDirectory("mail-legacy")
+        val url = "jdbc:sqlite:${directory.resolve("mail.db")}?journal_mode=WAL"
+        val base = TestPlatform(io.ktor.client.HttpClient(testEngine { error("Network unused") }))
+        val writeDriver = JdbcSqliteDriver(url)
+        val readDriver = JdbcSqliteDriver(url)
+        try {
+            MailDatabase.Schema.create(writeDriver)
+            val writer = MailStore(object : PlatformServices by base {
+                override fun databaseDriver() = writeDriver
+            }).apply { owner = "reader" }
+            val accounts = listOf(Account(1, "reader@example.invalid"))
+            fun replace(version: String): List<Message> {
+                val rows = (1L..130L).map { Message(it, 1, subject = "$version $it") }
+                writer.merge(SyncPage(rows, accounts, version, false, reset = true))
+                return rows
+            }
+            var onRead: (() -> Unit)? = null
+            val reader = MailStore(object : PlatformServices by base {
+                override fun databaseDriver() = readDriver
+                override fun decrypt(bytes: ByteArray): ByteArray {
+                    onRead?.invoke()
+                    return base.decrypt(bytes)
+                }
+            }).apply { owner = writer.owner }
+            replace("legacy")
+            MailDatabase(writeDriver).cacheQueries.clearKind(writer.owner, "revision")
+            onRead = {
+                onRead = null
+                writer.clear()
+            }
+            assertTrue(reader.summaries().isEmpty(), "Logout interrupted a cache without a revision")
+            assertNull(onRead)
+            assertTrue(reader.mailbox().isEmpty())
+
+            replace("first")
+            var latest = emptyList<Message>()
+            var reads = 0
+            onRead = {
+                // 128 small envelopes fit in a slice. Interrupt both scan attempts.
+                when (++reads) {
+                    1 -> replace("second")
+                    129 -> latest = replace("third")
+                }
+            }
+            val result = reader.summaries()
+            assertEquals(130, latest.size)
+            assertEquals(latest, result.sortedBy { it.id })
+        } finally {
+            readDriver.close()
+            writeDriver.close()
+            base.httpClient().close()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun foregroundActionsAndBackgroundPagesCommitTogetherOnSeparateConnections() {
         val directory = Files.createTempDirectory("cloud-mail-writers")
         val url = "jdbc:sqlite:${directory.resolve("mail.db")}?journal_mode=WAL"

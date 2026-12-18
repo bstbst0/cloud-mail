@@ -96,7 +96,11 @@ class MailStore(private val platform: PlatformServices) {
     // Android reserves the writer on transaction start. Read at most 512 KiB or one large
     // envelope per transaction, then release the lock before asking the Keystore to decrypt.
     private fun scanMessages(partition: String, consume: (Message) -> Unit): Boolean {
-        val revision = db.cacheQueries.mailboxRevision(partition).executeAsOneOrNull()
+        // A missing token before and after a legacy logout cannot identify a stable snapshot.
+        val revision = db.cacheQueries.mailboxRevision(partition).executeAsOneOrNull() ?: run {
+            db.cacheQueries.initializeLegacyRevision(partition)
+            db.cacheQueries.mailboxRevision(partition).executeAsOneOrNull() ?: return true
+        }
         var after = ""
         while (true) {
             val payloads = db.transactionWithResult {
