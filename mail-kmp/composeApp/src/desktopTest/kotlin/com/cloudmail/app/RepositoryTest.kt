@@ -387,6 +387,36 @@ class RepositoryTest {
         }
     }
 
+    @Test fun undoAfterAcknowledgementSurvivesReopenButCannotRestoreRevokedMail() {
+        HttpClient(testEngine { error("Offline cache test") }).use { client ->
+            val base = TestPlatform(client)
+            base.databaseDriver().use { driver ->
+                val platform = object : PlatformServices by base { override fun databaseDriver() = driver }
+                val original = Message(1, 1, subject = "Private", text = "Private body")
+                val store = MailStore(platform).apply { owner = "fixture#1" }
+                store.merge(page(listOf(original)))
+                val repository = MailRepository(store) { error("Offline") }
+                repository.action(original, "delete", true, "delete")
+                val deleted = Message(1, 0, deleted = true)
+                store.acknowledge(store.pending().single(), deleted)
+                store.merge(page(listOf(deleted), "after"))
+                repository.action(original, "delete", false, "undo")
+                val reopened = MailStore(platform).apply { owner = "fixture#1" }
+                assertEquals(listOf("undo"), reopened.pending().map { it.operationId })
+                assertEquals(Message(1, 1, deleted = true), reopened.mailbox()[1])
+                reopened.acknowledge(reopened.pending().single(), original)
+                assertEquals(original, store.mailbox()[1])
+
+                repository.action(original, "delete", true, "second-delete")
+                store.acknowledge(store.pending().single(), deleted)
+                reopened.merge(SyncPage(listOf(deleted), emptyList(), "revoked", false))
+                repository.action(original, "delete", false, "stale-undo")
+                assertTrue(store.pending().isEmpty())
+                assertEquals(deleted, store.message(1))
+            }
+        }
+    }
+
     @Test fun deletionTombstoneKeepsAuthorizedUndoIntentWithoutMakingItVisible() {
         val store = MailStore(TestPlatform(HttpClient(testEngine { error("Network unused") }))); store.owner = "u"
         val message = Message(1, 1, text = "owned message")

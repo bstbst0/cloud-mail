@@ -191,6 +191,13 @@ class WorkerHttpIntegrationTest {
             repository.action(replyMessage, "delete", true, UUID.randomUUID().toString())
             repository.sync(); otherRepository.sync()
             assertTrue(otherStore.messages().first { it.id == replyMessage.id }.deleted)
+            repository.action(replyMessage, "delete", false, UUID.randomUUID().toString())
+            assertEquals(1, store.pending().size)
+            repository.sync()
+            otherRepository.sync()
+            assertTrue(store.pending().isEmpty())
+            assertEquals(replyMessage, store.message(replyMessage.id))
+            assertEquals(replyMessage, otherStore.message(replyMessage.id))
             firstApi.logout()
             assertEquals(401, assertFailsWith<MailException> { firstApi.sync(null) }.code)
             // Revoking one device keeps the independently authenticated device valid.
