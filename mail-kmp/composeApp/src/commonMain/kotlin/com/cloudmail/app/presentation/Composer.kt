@@ -27,6 +27,7 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
     var rich by remember(draft.id) { mutableStateOf(RichText.restore(draft.text, draft.html)) }
     var discard by remember { mutableStateOf(false) }
     val editable = !state.sending && draft.operationId == null
+    val contacts = if (editable && !fromMenu && !discard) rememberRecipientContacts(state, draft.accountId) else emptyList()
     val canSend = !state.sending && !state.offline && (draft.operationId != null || (draft.to.isNotBlank() && draft.accountId > 0))
     DisposableEffect(Unit) { onDispose { onEditing(false) } }
     fun saveRich(next: RichText) { rich = next; vm.updateDraft(draft.copy(text = next.text, html = next.html())) }
@@ -66,10 +67,19 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                             state.accounts.forEach { account -> DropdownMenuItem(text = { Text(account.email) }, onClick = { vm.updateDraft(draft.copy(accountId = account.id)); fromMenu = false }) }
                         }
                     }
-                    OutlinedTextField(draft.to, { vm.updateDraft(draft.copy(to = it)) }, Modifier.fillMaxWidth().onFocusChanged { onEditing(it.isFocused) }, label = { Text("To") }, supportingText = { Text("Separate recipients with commas or semicolons") }, enabled = editable, trailingIcon = { TextButton(onClick = { showRecipients = !showRecipients }) { Text("Cc/Bcc") } })
+                    RecipientField(
+                        "To", draft.to, draft, contacts, editable, onEditing,
+                        supportingText = "Separate recipients with commas or semicolons",
+                        trailingIcon = { TextButton(onClick = { showRecipients = !showRecipients }) { Text("Cc/Bcc") } },
+                    ) { vm.updateDraft(draft.copy(to = it)) }
                     if (showRecipients) {
-                        OutlinedTextField(draft.cc, { vm.updateDraft(draft.copy(cc = it)) }, Modifier.fillMaxWidth().onFocusChanged { onEditing(it.isFocused) }, label = { Text("Cc") }, enabled = editable)
-                        OutlinedTextField(draft.bcc, { vm.updateDraft(draft.copy(bcc = it)) }, Modifier.fillMaxWidth().onFocusChanged { onEditing(it.isFocused) }, label = { Text("Bcc") }, supportingText = { Text("Hidden from other recipients") }, enabled = editable)
+                        RecipientField("Cc", draft.cc, draft, contacts, editable, onEditing) {
+                            vm.updateDraft(draft.copy(cc = it))
+                        }
+                        RecipientField(
+                            "Bcc", draft.bcc, draft, contacts, editable, onEditing,
+                            supportingText = "Hidden from other recipients",
+                        ) { vm.updateDraft(draft.copy(bcc = it)) }
                     }
                     OutlinedTextField(draft.subject, { vm.updateDraft(draft.copy(subject = it)) }, Modifier.fillMaxWidth().onFocusChanged { onEditing(it.isFocused) }, label = { Text("Subject") }, enabled = editable)
                     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium) {
