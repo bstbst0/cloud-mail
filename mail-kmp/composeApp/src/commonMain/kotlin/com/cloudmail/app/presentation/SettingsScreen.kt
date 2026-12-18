@@ -46,6 +46,15 @@ internal fun SettingsScreen(state: AppState, vm: MailViewModel) {
         Text("Delete asks for confirmation and offers Undo.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         HorizontalDivider()
         SectionTitle("Sync")
+        SettingSwitch(
+            "Sync drafts across devices",
+            "Save existing and new drafts, including recipients, as readable text on your mail server. Forwards and drafts with files stay on this device.",
+            state.syncDrafts, vm::setDraftSync
+        )
+        if (!state.syncDrafts && state.linkedDrafts.isNotEmpty()) {
+            Text("Sync is paused. Resume before sending a shared draft.", style = MaterialTheme.typography.bodySmall)
+        }
+        state.draftSyncError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Text("Background interval", style = MaterialTheme.typography.bodyMedium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf(15, 30, 60).forEach { minutes -> FilterChip(selected = state.syncMinutes == minutes, onClick = { vm.updateSyncSettings(minutes) }, label = { Text("$minutes min") }) } }
         Text("Background timing follows system battery and network limits. Pull updates immediately with Sync now.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -30,7 +30,9 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
     val editable = !state.sending && draft.operationId == null
     val contacts = if (editable && !fromMenu && !discard) rememberRecipientContacts(state, draft.accountId) else emptyList()
     val pendingFiles = draft.pendingForwardAttachments.isNotEmpty()
+    val paused = !state.syncDrafts && draft.id in state.linkedDrafts && draft.operationId == null
     val canSend = !state.sending && !state.offline && !pendingFiles && !state.preparingAttachments &&
+        !draft.needsReview && !paused &&
         (draft.operationId != null || (draft.to.isNotBlank() && draft.accountId > 0))
     DisposableEffect(Unit) { onDispose { onEditing(false) } }
     fun saveRich(next: RichText) { rich = next; vm.updateDraft(draft.copy(text = next.text, html = next.html())) }
@@ -57,7 +59,7 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                                     else -> "New message"
                                 }
                                 Text(title, style = MaterialTheme.typography.titleLarge)
-                                Text(if (state.preparingAttachments) "Preparing attachments…" else "Draft saved automatically",
+                                Text(if (state.preparingAttachments) "Preparing attachments…" else draft.saveLabel(state),
                                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             if (!compact) sendAction()
@@ -68,6 +70,24 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                 if (state.sending || state.preparingAttachments) LinearProgressIndicator(Modifier.fillMaxWidth())
                 HorizontalDivider()
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (draft.needsReview) {
+                        Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.tertiaryContainer) {
+                            Column(Modifier.padding(16.dp)) {
+                                Text("Review this copy", style = MaterialTheme.typography.titleSmall)
+                                Text(if (draft.missingReply)
+                                    "The original message is unavailable. Keep the text and recipients in a new message without the reply link."
+                                else "The original changed, was deleted or may have been sent elsewhere. Check Sent before keeping a new draft.",
+                                    style = MaterialTheme.typography.bodyMedium)
+                                TextButton(onClick = vm::keepDraftCopy) {
+                                    Text(if (draft.missingReply) "Keep as new message" else "Keep as new draft")
+                                }
+                            }
+                        }
+                    } else if (paused) {
+                        Text("Resume draft sync in Settings before sending this shared draft.", style = MaterialTheme.typography.bodyMedium)
+                    } else if (state.syncDrafts && !draft.localFilesOrForward) {
+                        state.draftSyncError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    }
                     Box {
                         OutlinedButton(
                             onClick = { fromMenu = true },
@@ -146,5 +166,26 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
             }
         }
     }
-    if (discard) AlertDialog(onDismissRequest = { discard = false }, title = { Text("Discard this draft?") }, text = { Text("The saved message and its attachments will be removed from this device.") }, confirmButton = { TextButton(onClick = { discard = false; vm.discardDraft() }) { Text("Discard", color = MaterialTheme.colorScheme.error) } }, dismissButton = { TextButton(onClick = { discard = false }) { Text("Keep editing") } })
+    if (discard) AlertDialog(
+        onDismissRequest = { discard = false },
+        title = { Text("Discard this draft?") },
+        text = {
+            Text(if (draft.id in state.linkedDrafts || (state.syncDrafts && !draft.needsReview && !draft.localFilesOrForward))
+                "This draft will be removed here and from other devices on the next sync."
+            else "The saved message and its attachments will be removed from this device.")
+        },
+        confirmButton = { TextButton(onClick = { discard = false; vm.discardDraft() }) { Text("Discard", color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton(onClick = { discard = false }) { Text("Keep editing") } }
+    )
+}
+
+internal fun Draft.saveLabel(state: AppState) = when {
+    needsReview -> "Local copy · Review needed"
+    operationId != null -> "Delivery pending"
+    !state.syncDrafts && id in state.linkedDrafts -> "Draft sync paused"
+    localFilesOrForward || !state.syncDrafts -> "Saved on this device"
+    id in state.syncedDrafts -> "Draft synced"
+    state.syncingDrafts -> "Syncing draft…"
+    state.drafts.none { it.id == id } -> "Drafts sync automatically"
+    else -> "Saved here · Sync pending"
 }
