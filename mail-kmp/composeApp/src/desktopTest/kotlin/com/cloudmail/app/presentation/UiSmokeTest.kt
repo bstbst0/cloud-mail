@@ -158,11 +158,44 @@ class UiSmokeTest {
             onNodeWithContentDescription("Jump to newest message").assertIsDisplayed().performClick()
             onNodeWithText("Letter 100").assertIsDisplayed()
             onNodeWithContentDescription("Jump to newest message").assertDoesNotExist()
-            onNode(hasScrollToIndexAction()).performScrollToIndex(38)
+            val afterJump = rowTop("Letter 100")
+            runOnIdle { state.value = mailbox(150) }
+            waitForIdle()
+            assertEquals(afterJump, rowTop("Letter 100"))
+            onNodeWithContentDescription("Jump to newest message").assertIsDisplayed().performClick()
+            onNodeWithText("Letter 150").assertIsDisplayed()
+            onNode(hasScrollToIndexAction()).performScrollToIndex(88)
             val top = rowTop("Letter 61")
             runOnIdle { state.value = mailbox(640) }
             waitForIdle()
             assertEquals(top, rowTop("Letter 61"))
+        }
+
+    @Test fun shrinkingAndReorderingTheMailboxKeepASurvivingVisibleMessageInPlace() =
+        runDesktopComposeUiTest(width = 420, height = 780) {
+            val vm = MailViewModel(UiPlatform())
+            val mail = (640L downTo 1L).map { Message(it, 1, subject = "Letter $it", text = "Message preview") }
+            val state = mutableStateOf(AppState(accounts = listOf(Account(1, "reader@example.com")), messages = mail))
+            setContent {
+                DisposableEffect(vm) { onDispose { vm.dispose() } }
+                MailWorkspace(state.value, vm)
+            }
+            fun rowTop() = onNodeWithText("Letter 102").assertIsDisplayed().fetchSemanticsNode().positionInRoot.y
+            fun publish(messages: List<Message>) {
+                runOnIdle { state.value = state.value.copy(messages = messages) }
+                waitForIdle()
+            }
+            onNode(hasScrollToIndexAction()).performScrollToIndex(537)
+            val top = rowTop()
+            val remaining = mail.filterNot { it.id in 151L..600L }
+            publish(remaining)
+            assertEquals(top, rowTop())
+            val reordered = remaining.drop(80) + remaining.take(80)
+            publish(reordered)
+            assertEquals(top, rowTop())
+            // The first row disappears as a large range moves above the next surviving row.
+            publish(mail.filterNot { it.id == 103L })
+            assertEquals(top, rowTop())
         }
 
     @Test fun compactLoginReadComposeAndSettings() = runDesktopComposeUiTest(width = 420, height = 780) {

@@ -347,13 +347,16 @@ private fun MessageList(state: AppState, vm: MailViewModel, list: LazyListState,
     // A batch can move the current key beyond LazyColumn's nearby-key lookup range.
     SideEffect {
         val layout = list.layoutInfo
-        if (layout.totalItemsCount in 1 until state.messages.size && state.search == null) {
-            val first = list.firstVisibleItemIndex
-            val offset = list.firstVisibleItemScrollOffset
-            // Even the first row may be the target of a tap when a batch arrives.
-            val anchor = layout.visibleItemsInfo.firstOrNull { it.index == first }?.key
-            val next = state.messages.indexOfFirst { it.id == anchor }
-            if (next >= 0 && next != first) list.requestScrollToItem(next, offset)
+        if (state.search == null && state.messages.isNotEmpty()) {
+            // Keep the first surviving row at its old pixel offset, including after removals.
+            for (item in layout.visibleItemsInfo) {
+                if (state.messages.getOrNull(item.index)?.id == item.key) break
+                val next = state.messages.indexOfFirst { it.id == item.key }
+                if (next >= 0) {
+                    list.requestScrollToItem(next, -item.offset)
+                    break
+                }
+            }
         }
     }
     if (state.messages.isEmpty() && state.nextSearchPage == null) {
