@@ -23,10 +23,15 @@ import kotlinx.coroutines.swing.Swing
 import kotlinx.coroutines.withContext
 
 /** OS keyring stores secrets. Machines without a keyring get an explicit, memory-only session. */
-class DesktopPlatform : PlatformServices {
+class DesktopPlatform internal constructor(
+    private val root: File,
+    private val vault: DesktopSecretStore = DesktopVault(root),
+    tray: DesktopTray = SystemDesktopTray()
+) : PlatformServices, AutoCloseable {
+    constructor() : this(File(System.getProperty("user.home"), ".cloud-mail"))
+
     private val memory = mutableMapOf<String, String>()
-    private val root = File(System.getProperty("user.home"), ".cloud-mail")
-    private val vault = DesktopVault(root)
+    private val notifications = DesktopNotifications(tray)
     // Existing ciphertext is preserved if its key is unavailable. No key replacement.
     private val recoveredKey = if (vault.available) runCatching { vault.read("cache-key") }.getOrNull() else null
     override val defaultServerUrl: String get() = System.getProperty("cloudmail.defaultServerUrl", "")
@@ -37,11 +42,22 @@ class DesktopPlatform : PlatformServices {
             SecureRandom().nextBytes(it); putSecret("cache-key", Base64.getEncoder().encodeToString(it))
         }
     }
-    override fun secret(key: String) = memory[key] ?: if (persistentSecureStorage) vault.read(key) else null
+    override fun secret(key: String): String? {
+        memory[key]?.let { return it }
+        if (!persistentSecureStorage) return null
+        val value = vault.read(key)
+        // Restore notification eligibility with the ViewModel's existing vault read.
+        if (key == "session" && value != null) notifications.start(value)
+        return value
+    }
     override fun putSecret(key: String, value: String?) {
+        if ((key == "session" || key == "server") && (value == null || value != memory[key])) notifications.reset()
         if (persistentSecureStorage) vault.write(key, value)
         if (value == null) memory.remove(key) else memory[key] = value
+        if (key == "session" && value != null) notifications.start(value)
     }
+    override fun notifyMail(messages: List<Message>) = notifications.show(messages)
+    override fun close() = notifications.close()
     override fun encrypt(bytes: ByteArray): ByteArray {
         val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }; val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv)); return iv + cipher.doFinal(bytes)
