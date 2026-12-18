@@ -76,6 +76,103 @@ class MailPerformanceTest {
         } finally { client.close() }
     }
 
+    @Test fun batchedTombstonesDoNotRetainLargeCachedBodiesAcrossMerge() {
+        HttpClient(testEngine { error("Network unused") }).use { client ->
+            mergeHeapFixture(client, "tombstones") { platform ->
+                val rows = 12
+                val payload = 3 * 1024 * 1024
+                val accounts = listOf(Account(1, "reader@example.invalid"))
+                val large = (1L..rows.toLong()).map {
+                    Message(it, 1, subject = "large-$it", html = "x".repeat(payload), cachedHtmlSource = "remote")
+                }
+                val initial = MailStore(platform).apply { owner = "heap-fixture" }
+                initial.merge(SyncPage(large, accounts, "initial", false, reset = true))
+                platform.baselineHeap()
+                initial.merge(SyncPage((1L..rows.toLong()).map { Message(it, 0, deleted = true) }, accounts, "deleted", false))
+                platform.finishMerge()
+                assertEquals(rows, platform.largeDecryptions)
+                assertTrue((1L..rows.toLong()).all { initial.message(it)?.html.isNullOrEmpty() })
+                platform.assertBoundedGrowth(rows.toLong() * payload / 2)
+            }
+        }
+    }
+
+    @Test fun ordinaryUpdatesReuseLargeCachedInlineBodiesOneRowAtATime() {
+        HttpClient(testEngine { error("Network unused") }).use { client ->
+            mergeHeapFixture(client, "live-updates") { platform ->
+                val rows = 12
+                val payload = 3 * 1024 * 1024
+                val accounts = listOf(Account(1, "reader@example.invalid"))
+                val remote = "<p>remote</p>"
+                val hydrated = (1L..rows.toLong()).map {
+                    Message(it, 1, subject = "before-$it", html = "x".repeat(payload), cachedHtmlSource = remote)
+                }
+                val store = MailStore(platform).apply { owner = "heap-fixture" }
+                store.merge(SyncPage(hydrated + Message(99, 1, subject = "stale"), accounts, "initial", false, reset = true))
+                platform.baselineHeap()
+                store.merge(SyncPage(hydrated.map { it.copy(subject = "after-${it.id}", html = remote, cachedHtmlSource = "") }, accounts, "updated", false))
+                platform.finishMerge()
+                assertEquals(rows, platform.largeDecryptions)
+                for (row in hydrated) {
+                    val merged = store.message(row.id)
+                    assertEquals("after-${row.id}", merged?.subject)
+                    assertEquals(row.html, merged?.html)
+                    assertEquals(remote, merged?.cachedHtmlSource)
+                }
+                platform.assertBoundedGrowth(rows.toLong() * payload / 2)
+
+                store.merge(SyncPage(hydrated.map { it.copy(subject = "reset-${it.id}", html = remote, cachedHtmlSource = "") }, accounts, "reset", false, reset = true))
+                assertNull(store.message(99))
+                for (row in hydrated) {
+                    val merged = store.message(row.id)
+                    assertEquals("reset-${row.id}", merged?.subject)
+                    assertEquals(row.html, merged?.html)
+                    assertEquals(remote, merged?.cachedHtmlSource)
+                }
+            }
+        }
+    }
+
+    class MergeHeapPlatform(client: HttpClient, private val operation: String) : PlatformServices by TestPlatform(client) {
+        var largeDecryptions = 0
+            private set
+        private var baseline = 0L
+        private var maximumGrowth = 0L
+        private var startedAt = 0L
+        private var mergeNs = 0L
+        private var measuring = false
+        override fun encrypt(bytes: ByteArray) = bytes
+        override fun decrypt(bytes: ByteArray): ByteArray {
+            if (measuring && bytes.size > 100_000) {
+                largeDecryptions++
+                System.gc(); System.gc()
+                maximumGrowth = maxOf(maximumGrowth, usedHeap() - baseline)
+            }
+            return bytes
+        }
+        fun baselineHeap() {
+            System.gc(); System.gc()
+            baseline = usedHeap()
+            maximumGrowth = 0
+            largeDecryptions = 0
+            measuring = true
+            startedAt = System.nanoTime()
+        }
+        fun finishMerge() {
+            measuring = false
+            mergeNs = System.nanoTime() - startedAt
+        }
+        fun assertBoundedGrowth(limit: Long) {
+            println("MERGE_HEAP,$operation,max_growth_bytes,$maximumGrowth,large_decryptions,$largeDecryptions,merge_ns,$mergeNs")
+            assertTrue(maximumGrowth < limit, "Merge retained $maximumGrowth bytes while reading cached bodies")
+        }
+        private fun usedHeap() = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()
+    }
+
+    private fun mergeHeapFixture(client: HttpClient, operation: String, block: (MergeHeapPlatform) -> Unit) {
+        block(MergeHeapPlatform(client, operation))
+    }
+
     @Test fun repositoryEncryptionRunsOffCallerThread() = runBlocking {
         val caller = Thread.currentThread()
         val page = SyncPage(listOf(Message(1, 1, text = "Synthetic")), listOf(Account(1, "synthetic@example.com")), "cursor", false, true)
