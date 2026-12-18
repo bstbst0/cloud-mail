@@ -1,11 +1,11 @@
 import BizError from '../error/biz-error';
 import jwtUtils from '../utils/jwt-utils';
-import permService from './perm-service';
 
 const MAX_DRAFT_BYTES = 256 * 1024;
 const MAX_USER_BYTES = 8 * 1024 * 1024;
 const MAX_ACTIVE = 100;
-const MAX_IDS = 10000;
+const MAX_LEGACY_IDS = 10000;
+const GENERATION_SIZE = 1024;
 const PAGE_SIZE = 10;
 const idPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const stringFields = ['to', 'cc', 'bcc', 'subject', 'text', 'html'];
@@ -50,12 +50,7 @@ function normalizeDraft(id, value) {
 }
 
 async function authorize(c, userId) {
-    if (!c.env.admin || c.get('user').email !== c.env.admin) {
-        const keys = await permService.userPermKeys(c, userId);
-        if (!keys.includes('account:query') || !keys.includes('email:send')) {
-            throw new BizError('Forbidden', 403);
-        }
-    }
+    if (!c.get('draftAccess')) throw new BizError('Forbidden', 403);
     const now = Math.floor(Date.now() / 1000);
     const expiresAt = (Math.floor(now / 60) + 1) * 60;
     const row = await c.env.db.prepare(`
@@ -87,6 +82,36 @@ function record(row) {
     };
 }
 
+const watermarkQuery = `
+    SELECT (SELECT epoch FROM app_draft_meta WHERE id = 1) AS epoch,
+        (SELECT COALESCE(MAX(seq), 0) FROM app_draft_change WHERE user_id = ?1) AS seq`;
+
+// At most 100 live references. A busy editor can change one version without
+// invalidating any other client's pagination or forcing a body re-download.
+async function active(c, userId) {
+    const db = c.env.db;
+    const [watermark, live] = await db.batch([
+        db.prepare(watermarkQuery).bind(userId),
+        db.prepare(`
+            SELECT draft_id AS id, version FROM app_draft d
+            WHERE d.user_id = ? AND d.body IS NOT NULL AND ${currentOwner}
+            ORDER BY d.draft_id
+        `).bind(userId),
+    ]);
+    const { epoch, seq } = watermark.results[0];
+    return { epoch, createPrefix: `d2_${epoch}_${Math.floor(seq / GENERATION_SIZE)}_`, drafts: live.results };
+}
+
+async function get(c, userId, id) {
+    if (!idPattern.test(id)) throw new BizError('Invalid draft ID', 400);
+    const row = await c.env.db.prepare(`
+        SELECT draft_id, version, operation_id, body FROM app_draft d
+        WHERE d.user_id = ? AND d.draft_id = ? AND (d.body IS NULL OR ${currentOwner})
+    `).bind(userId, id).first();
+    if (!row) throw new BizError('Draft not found', 404);
+    return record(row);
+}
+
 async function list(c, userId, query) {
     const requested = Number(query.limit ?? PAGE_SIZE);
     if (!Number.isSafeInteger(requested) || requested < 1) throw new BizError('Invalid draft page limit', 400);
@@ -99,10 +124,7 @@ async function list(c, userId, query) {
     const db = c.env.db;
     // Read the watermark and rows in one D1 transaction. Never combine pages across a write.
     const [watermark, page] = await db.batch([
-        db.prepare(`
-            SELECT (SELECT epoch FROM app_draft_meta WHERE id = 1) AS epoch,
-                (SELECT COALESCE(MAX(seq), 0) FROM app_draft_change WHERE user_id = ?) AS seq
-        `).bind(userId),
+        db.prepare(watermarkQuery).bind(userId),
         db.prepare(`
             SELECT draft_id, version, operation_id, body FROM app_draft d
             WHERE d.user_id = ? AND d.draft_id > ? AND (d.body IS NULL OR ${currentOwner})
@@ -131,18 +153,29 @@ const validTarget = `
         WHERE a.account_id = ?5 AND a.user_id = ?1 AND a.is_del = 0 AND u.is_del = 0 AND u.status = 0)
     AND (?6 IS NULL OR EXISTS (
         SELECT 1 FROM email e JOIN account a ON a.account_id = e.account_id AND a.user_id = e.user_id
-        WHERE e.email_id = ?6 AND e.user_id = ?1 AND e.is_del = 0 AND e.status != 6 AND a.is_del = 0
+        WHERE e.email_id = ?6 AND e.user_id = ?1 AND e.account_id = ?5
+            AND e.is_del = 0 AND e.status != 6 AND a.is_del = 0
     ))`;
 const withinBudget = `
     (SELECT COALESCE(SUM(byte_count), 0) FROM app_draft
         WHERE user_id = ?1 AND draft_id != ?2 AND body IS NOT NULL) + ?7 <= ${MAX_USER_BYTES}`;
 
+// Only the current or immediately previous generation can create a new ID.
+// Once 2,048 further changes have retired a tombstone, delayed PUTs still fail.
+const validGeneration = `EXISTS (
+    SELECT 1 FROM (${watermarkQuery})
+    WHERE ?2 GLOB 'd2_' || epoch || '_' || (seq / ${GENERATION_SIZE}) || '_?*'
+       OR (seq >= ${GENERATION_SIZE} AND
+           ?2 GLOB 'd2_' || epoch || '_' || (seq / ${GENERATION_SIZE} - 1) || '_?*')
+)`;
 const create = `
     INSERT INTO app_draft(user_id, draft_id, version, operation_id, account_id, byte_count, body)
     SELECT ?1, ?2, ?3 + 1, ?4, ?5, ?7, ?8
     WHERE ${validTarget} AND ${unusedOperation} AND ${withinBudget}
         AND (SELECT COUNT(*) FROM app_draft WHERE user_id = ?1 AND body IS NOT NULL) < ${MAX_ACTIVE}
-        AND (SELECT COUNT(*) FROM app_draft WHERE user_id = ?1) < ${MAX_IDS}
+        AND CASE WHEN ?2 GLOB 'd2_*' THEN ${validGeneration}
+            ELSE (SELECT COUNT(*) FROM app_draft WHERE user_id = ?1 AND draft_id NOT GLOB 'd2_*') < ${MAX_LEGACY_IDS}
+        END
     ON CONFLICT(user_id, draft_id) DO NOTHING
     RETURNING version`;
 const update = `
@@ -172,7 +205,8 @@ async function mutate(c, userId, id, { version, operationId }, draft) {
 
     const row = await db.prepare(`
         SELECT d.draft_id, d.version, d.operation_id, d.body, (${unusedOperation}) AS unused,
-            (${draft ? validTarget : '1'}) AS allowed
+            (${draft ? validTarget : '1'}) AS allowed,
+            (${validGeneration}) AS current_generation
         FROM (SELECT 1) LEFT JOIN app_draft d ON d.user_id = ?1 AND d.draft_id = ?2
             AND (d.body IS NULL OR ${currentOwner})
     `).bind(...args.slice(0, 6)).first();
@@ -183,12 +217,17 @@ async function mutate(c, userId, id, { version, operationId }, draft) {
         throw new BizError('Draft version or operation conflict', 409);
     }
     if (!row.allowed) throw new BizError('Draft account or reply not found', 404);
+    if (id.startsWith('d2_') && !row.current_generation) {
+        throw new BizError('Draft creation window expired. Refresh the active draft list.', 409);
+    }
     throw new BizError('Draft storage quota exceeded', 413);
 }
 
 const draftService = {
     authorize,
     list,
+    active,
+    get,
     put(c, userId, id, params) {
         checkMutation(id, params, ['version', 'operationId', 'draft']);
         return mutate(c, userId, id, params, normalizeDraft(id, params.draft));

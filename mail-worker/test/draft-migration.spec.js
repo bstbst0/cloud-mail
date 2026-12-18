@@ -113,6 +113,9 @@ describe('Additive draft migration against synthetic D1', () => {
         expect(page.data.next).toEqual(expect.any(String));
         // Destructive rollback from the guide, on the disposable fixture only.
         await runBatch([
+            'DROP TRIGGER IF EXISTS app_draft_account_candidate',
+            'DROP TRIGGER IF EXISTS app_draft_user_candidate',
+            'DROP TABLE IF EXISTS app_draft_replacement',
             'DROP TRIGGER IF EXISTS app_draft_account_insert',
             'DROP TRIGGER IF EXISTS app_draft_account_update',
             'DROP TRIGGER IF EXISTS app_draft_account_delete',
@@ -137,6 +140,8 @@ describe('Additive draft migration against synthetic D1', () => {
         await env.db.prepare("UPDATE account SET name = 'Edited after rollback' WHERE account_id = 1").run();
         await applyD1Migrations(env.db, [drafts]);
         expect((await request('/app/v1/drafts', tokens[1])).data).toEqual({ drafts: [], next: null });
+        expect((await request('/app/v1/drafts/local-id', tokens[1], 'PUT',
+            { ...payload, version: 1, operationId: 'stale-after-rollback' })).httpStatus).toBe(409);
         expect((await request('/app/v1/drafts/local-id', tokens[1], 'PUT', payload)).code).toBe(200);
         expect((await request('/app/v1/drafts/second-id', tokens[1], 'PUT', second)).code).toBe(200);
         // The rebuilt sequence matches the old cursor, so only the epoch prevents a mixed snapshot.

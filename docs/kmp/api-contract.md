@@ -40,6 +40,8 @@ Send JSON: `{operationId,accountId,to:[String],cc:[String],bcc:[String],subject,
 
 Native replies use the address that owns the original message. A mismatched `accountId` and `replyToId` returns 400 before reserving a send operation. A forward uses a new message with a local link to its source and a fixed sender. Its encrypted draft keeps the list of outstanding downloads until every file is ready or the user explicitly omits the original files.
 
+Optional [cross-device drafts](draft-sync.md) use an active version index, single-record GET, conditional PUT and a conditional DELETE before sending. Apply migration 0002 before enabling those routes. The sender and original reply account must match for both drafts and delivery.
+
 ## Search semantics
 
 Search covers all active mail in the selected address scope unless a folder is specified. Fields combine with AND. Each of `q`, `from`, `to`, `cc`, `bcc` and `subject` is a literal substring up to 200 characters. From matches the sender's address or display name. To and Cc match their respective recipient addresses. Free text and Bcc filters can only match Bcc on the sender's copy. SQLite lowercasing folds ASCII, while local Kotlin matching can also fold non-ASCII characters. Date-only endpoints include the entire UTC day. The attachment filter excludes inline images.

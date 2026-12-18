@@ -115,6 +115,7 @@ describe('Draft synchronization and conditional claims', () => {
 describe('Draft access and ownership', () => {
     it('requires an authenticated session for every route and respects logout', async () => {
         checkStatus(await request(path), 401);
+        checkStatus(await request(path + '/draft-1'), 401);
         checkStatus(await put(sample, 0, 'unauth-put', null), 401);
         checkStatus(await remove(1, 'unauth-del', null), 401);
         checkStatus(await request('/app/v1/logout', tokens[1], 'DELETE'), 200);
@@ -128,6 +129,8 @@ describe('Draft access and ownership', () => {
             .bind(key).run();
         for (const token of [tokens[1], legacy]) {
             checkStatus(await request(path, token), 403);
+            checkStatus(await request(path + '?view=active', token), 403);
+            checkStatus(await request(path + '/draft-1', token), 403);
             checkStatus(await put(sample, 1, 'forbidden', token), 403);
             checkStatus(await remove(1, 'forbidden', token), 403);
         }
@@ -157,6 +160,7 @@ describe('Draft access and ownership', () => {
     it('allows a sender switch only between currently owned accounts', async () => {
         await env.db.prepare("INSERT INTO account(account_id, user_id, email) VALUES (3, 1, 'third@example.invalid')").run();
         await put();
+        checkStatus(await put({ ...sample, accountId: 3 }, 1, 'other-reply-sender'), 404);
         const switched = await put({ ...sample, accountId: 3, replyToId: null }, 1, 'new-sender');
         checkStatus(switched, 200);
         await env.db.prepare('UPDATE account SET user_id = 2 WHERE account_id = 1').run();
@@ -186,6 +190,24 @@ describe('Draft access and ownership', () => {
         expect((await request(path, tokens[1])).data.drafts).toEqual([tombstone]);
     });
 
+    it.each(['account', 'user'])('cleans replaced %s IDs on email collision but preserves ignored inserts', async table => {
+        await env.db.prepare(`CREATE UNIQUE INDEX fixture_email ON ${table}(email COLLATE NOCASE)`).run();
+        await put();
+        const values = table === 'account'
+            ? "account(account_id,user_id,email) VALUES (3,2,'USER1@EXAMPLE.COM')"
+            : "user(user_id,email,password,salt) VALUES (3,'USER1@EXAMPLE.COM',hex(randomblob(32)),hex(randomblob(16)))";
+        await env.db.prepare('INSERT OR IGNORE INTO ' + values).run();
+        expect((await request(path + '/draft-1', tokens[1])).data.draft).toEqual(sample);
+        await env.db.prepare('INSERT OR REPLACE INTO ' + values).run();
+        expect(await env.db.prepare('SELECT 1 FROM app_draft WHERE body IS NOT NULL').first()).toBeNull();
+        if (table === 'account') {
+            expect((await request(path + '/draft-1', tokens[1])).data.deleted).toBe(true);
+            checkStatus(await request(path + '/draft-1', tokens[2]), 404);
+        } else {
+            expect(await env.db.prepare('SELECT 1 FROM app_draft_change WHERE user_id = 1').first()).toBeNull();
+        }
+    });
+
     it('erases removed users’ content and drops their metadata only on physical user deletion', async () => {
         await put();
         await env.db.prepare('UPDATE user SET is_del = 1 WHERE user_id = 1').run();
@@ -206,6 +228,27 @@ describe('Draft access and ownership', () => {
 });
 
 describe('Draft input and snapshot boundaries', () => {
+    it('reads the live version index and individual changes through concurrent autosave and deletion', async () => {
+        const device = await legacyToken();
+        const initial = (await request(path + '?view=active', tokens[1])).data;
+        expect(initial.drafts).toEqual([]);
+        expect(initial.createPrefix).toBe('d2_' + initial.epoch + '_0_');
+        const a = { ...sample, id: initial.createPrefix + 'first' };
+        const b = { ...sample, id: initial.createPrefix + 'second' };
+        await put(a, 0, 'create-first');
+        const second = await put(b, 0, 'create-second');
+        const index = await request(path + '?view=active', device);
+        expect(index.data.drafts).toEqual([{ id: a.id, version: 1 }, { id: b.id, version: 1 }]);
+        const updated = await put({ ...a, text: 'New body' }, 1, 'edit-current');
+        expect((await request(path + '/' + a.id, device)).data).toEqual(updated.data);
+        expect((await request(path + '/' + b.id, device)).data).toEqual(second.data);
+        checkStatus(await request(path + '/' + b.id, tokens[2]), 404);
+        checkStatus(await request(path + '/bad.id', device), 400);
+        const deleted = await remove(2, 'erase-current', tokens[1], a.id);
+        expect((await request(path + '/' + a.id, device)).data).toEqual(deleted.data);
+        expect((await request(path + '?view=active', device)).data.drafts).toEqual([{ id: b.id, version: 1 }]);
+    });
+
     it('rejects every attachment field, sending state and markup outside native formatting', async () => {
         for (const extra of [
             { attachments: [] }, { attachments: [{ name: 'test.txt', contentBase64: 'dGVzdA==' }] },
@@ -363,9 +406,35 @@ describe('Draft quotas', () => {
             .toEqual({ n: 2048, seq: 10000 });
         expect(await put()).toEqual(first);
         checkStatus(await put({ ...sample, id: 'new-id' }, 0, 'new-id-op'), 413);
+        const { createPrefix } = (await request(path + '?view=active', tokens[1])).data;
+        const current = { ...sample, id: createPrefix + 'new-id' };
+        checkStatus(await put(current, 0, 'open-after-legacy-limit'), 200);
         checkStatus(await put(sample, 1, 'last-edit'), 200);
         checkStatus(await remove(2, 'last-delete'), 200);
         checkStatus(await put(), 409);
+    });
+
+    it('expires retired generation IDs without readmitting an old creation or dropping a live draft', async () => {
+        const active = async () => (await request(path + '?view=active', tokens[1])).data;
+        const { createPrefix } = await active();
+        const old = { ...sample, id: createPrefix + 'deleted' };
+        const live = { ...sample, id: createPrefix + 'live' };
+        checkStatus(await put(old, 0, 'create-deleted'), 200);
+        checkStatus(await put(live, 0, 'create-live'), 200);
+        checkStatus(await remove(1, 'delete-first', tokens[1], old.id), 200);
+        await env.db.prepare(`
+            WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < 2048)
+            INSERT INTO app_draft(user_id, draft_id, version, byte_count)
+            SELECT 1, 'retired-' || n, 2, 0 FROM ids
+        `).run();
+        checkStatus(await request(path + '/' + old.id, tokens[1]), 404);
+        checkStatus(await put(old, 0, 'create-deleted'), 409);
+        checkStatus(await put(old, 0, 'delayed-retry'), 409);
+        checkStatus(await put(live, 1, 'edit-still-live'), 200);
+        const next = await active();
+        expect(next.createPrefix).not.toBe(createPrefix);
+        expect(next.drafts).toEqual([{ id: live.id, version: 2 }]);
+        checkStatus(await put({ ...old, id: next.createPrefix + 'fresh' }, 0, 'fresh-operation'), 200);
     });
 
     it('rate limits only the caller, returns Retry-After and resets expired buckets', async () => {

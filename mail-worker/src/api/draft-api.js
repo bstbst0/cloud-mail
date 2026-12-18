@@ -19,8 +19,15 @@ async function requireAccess(c, next) {
 }
 
 app.get(drafts, requireAccess, async c => {
-    const page = await draftService.list(c, uid(c), c.req.query());
+    const page = c.req.query('view') === 'active'
+        ? await draftService.active(c, uid(c))
+        : await draftService.list(c, uid(c), c.req.query());
     return c.json(result.ok(page));
+});
+
+app.get(draft, requireAccess, async c => {
+    const record = await draftService.get(c, uid(c), c.req.param('id'));
+    return c.json(result.ok(record));
 });
 
 app.put(draft, requireAccess, limitBody(512 * 1024), async c => {
