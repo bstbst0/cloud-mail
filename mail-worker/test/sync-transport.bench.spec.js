@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:test';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { setup } from './fixtures';
 import { addMail, syncCycle } from './sync-helpers';
 
@@ -8,12 +8,8 @@ import { addMail, syncCycle } from './sync-helpers';
 // the isolated fixture's rate table every 120 requests; the projection adds 60 s per window.
 const RATE_WINDOW = 120;
 const LEGACY = 'limit=5', BATCH = 'limit=5&batch=90';
+const FIRST_SYNTHETIC_ID = 1000;
 let tokens;
-beforeEach(async () => { tokens = await setup(); });
-// Large isolated databases can disconnect while the pool restores per-test storage; shrink them first.
-const shrink = async () => {
- for (const table of ['email', 'app_change_log', 'app_rate_limit']) await env.db.prepare(`DELETE FROM ${table}`).run();
-};
 
 async function measure(query) {
  await env.db.prepare('DELETE FROM app_rate_limit').run();
@@ -60,9 +56,20 @@ const scenarios = [
 ];
 
 describe.runIf(import.meta.env.MODE === 'sync-bench')('Sync transport benchmark', () => {
+ beforeAll(async () => { tokens = await setup(); });
+ beforeEach(async () => {
+  // The delete trigger appends tombstones, so clear those events after the messages.
+  await env.db.batch([
+   env.db.prepare('DELETE FROM email WHERE email_id >= ?').bind(FIRST_SYNTHETIC_ID),
+   env.db.prepare('DELETE FROM app_change_log WHERE message_id >= ?').bind(FIRST_SYNTHETIC_ID),
+   env.db.prepare('DELETE FROM app_rate_limit'),
+  ]);
+  expect(await env.db.prepare('SELECT count(*) FROM email WHERE user_id=1').first('count(*)')).toBe(2);
+  expect(await env.db.prepare('SELECT count(*) FROM app_change_log WHERE user_id=1').first('count(*)')).toBe(2);
+ });
  for (const [name, count, size] of scenarios) {
   it(name, async () => {
-   await addMail(1000, count, size);
+   await addMail(FIRST_SYNTHETIC_ID, count, size);
    const rounds = [];
    for (let round = 0; round < 3; round++) {
     const legacy = await measure(LEGACY), batch = await measure(BATCH);
@@ -84,7 +91,6 @@ describe.runIf(import.meta.env.MODE === 'sync-bench')('Sync transport benchmark'
     maxPageBytes: rounds[0][mode].maxPageBytes, totalBytes: rounds[0][mode].totalBytes,
    });
    console.log('SYNC_BENCH_SUMMARY ' + JSON.stringify({scenario: name, messages: count + 2, legacy: summary('legacy'), batch: summary('batch')}));
-   await shrink();
   }, 1_800_000);
  }
 });

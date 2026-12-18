@@ -46,10 +46,10 @@ The budgets count stored UTF-8 bytes. JSON escaping and inline-image HTML normal
 
 ## Benchmark
 
-Run from `mail-worker/`, one scenario per process:
+Run all four scenarios together from `mail-worker/`.
 
 ```sh
-npx vitest run test/sync-transport.bench.spec.js --mode sync-bench -t 'small-10000$'
+npx vitest run test/sync-transport.bench.spec.js --mode sync-bench
 ```
 
 The benchmark is skipped in the normal `npm test` run. Each scenario syncs the same synthetic isolated mailbox three times in each mode and checks that both modes yield identical DTO digests. Times are local `workerd` and D1 simulation medians on a Linux VM. They exclude network round trips and client parsing, encryption and storage.
@@ -60,15 +60,17 @@ Small mailboxes use about 2 KiB per message. The mixed mailbox has 5% at 300 KB,
 
 | Scenario | Legacy requests | Batch requests | Legacy ms | Batch ms | First 100 messages, legacy | First 100 messages, batch | Projected lower bound, legacy | Projected lower bound, batch |
 |---|---:|---:|---:|---:|---|---|---:|---:|
-| 102 small | 21 | 4 | 127 | 27 | 20 requests, 120 ms | 3 requests, 22 ms | 0.1 s | 0.03 s |
-| 1,002 small | 201 | 14 | 1,351 | 185 | 20 requests, 117 ms | 3 requests, 36 ms | 61.4 s | 0.2 s |
-| 10,002 small | 2,001 | 114 | 11,923 | 1,206 | 20 requests, 97 ms | 3 requests, 20 ms | 971.9 s (16.2 min) | 1.2 s |
-| 1,002 mixed | 201 | 151 | 1,439 | 1,225 | 20 requests, 141 ms | 16 requests, 110 ms | 61.4 s | 61.2 s |
+| 102 small | 21 | 4 | 127 | 37 | 20 requests, 122 ms | 3 requests, 31 ms | 0.13 s | 0.04 s |
+| 1,002 small | 201 | 14 | 1,215 | 154 | 20 requests, 116 ms | 3 requests, 22 ms | 61.2 s | 0.15 s |
+| 10,002 small | 2,001 | 114 | 13,395 | 1,435 | 20 requests, 114 ms | 3 requests, 20 ms | 973.4 s | 1.44 s |
+| 1,002 mixed | 201 | 151 | 2,106 | 1,377 | 20 requests, 150 ms | 16 requests, 156 ms | 62.1 s | 61.4 s |
 
 | Scenario | Legacy max page | Batch max page | Legacy total | Batch total |
 |---|---:|---:|---:|---:|
-| 10,002 small | 12,353 B | 215,418 B | 24,684,947 B | 23,919,044 B |
-| 1,002 mixed | 320,243 B | 320,243 B | 20,547,934 B | 20,527,756 B |
+| 102 small | 12,337 B | 215,232 B | 247,883 B | 241,080 B |
+| 1,002 small | 12,340 B | 215,235 B | 2,469,005 B | 2,393,433 B |
+| 10,002 small | 12,353 B | 215,418 B | 24,686,047 B | 23,919,108 B |
+| 1,002 mixed | 320,247 B | 320,247 B | 20,548,773 B | 20,528,387 B |
 
 Both modes return 5 messages on the first page.
 
@@ -78,4 +80,4 @@ Before the change, on base `6ed9fea`, the same benchmark sent `batch=90` and got
 
 - The 10,000-message batched projection covers only Worker requests. Android must still parse, encrypt and store every message. The earlier desktop scale baseline measured about 4.2 s for 10,000 messages merged in 5-message pages.
 - Mailboxes with many bodies over 16 KiB benefit less, because those pages fall back to `limit`.
-- After a large-database scenario, the Vitest Workers pool can report "Network connection lost" while restoring isolated storage. This also happens on the base commit. Each scenario logs its summary only after its equality checks pass.
+- Restoring a 10,000-message snapshot sometimes disconnected the Workers pool. The dedicated `sync-bench` mode runs only this file in a fresh local database, clears generated messages, their change events and rate counters before each scenario, then verifies both original counts. The normal suite retains per-test storage isolation. Cursor byte lengths can vary with the sequence numbers.
