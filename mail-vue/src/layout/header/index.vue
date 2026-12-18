@@ -16,7 +16,7 @@
       <div v-else class="dark-icon icon-item" @click="openDark($event)">
         <Icon icon="solar:moon-linear"/>
       </div>
-      <div v-if="settingStore.settings.notice !== 1" class="notice icon-item" @click="openNotice">
+      <div v-if="hasSiteNotice(settingStore.settings)" class="notice icon-item" @click="openNotice">
         <Icon icon="streamline-plump:announcement-megaphone"/>
       </div>
       <el-dropdown ref="userinfoRef" @visible-change="e => userInfoShow = e" :teleported="false" popper-class="detail-dropdown">
@@ -81,7 +81,7 @@ import {useUiStore} from "@/store/ui.js";
 import {useUserStore} from "@/store/user.js";
 import {useRoute} from "vue-router";
 import {computed, ref} from "vue";
-import {useSettingStore} from "@/store/setting.js";
+import {hasSiteNotice, useSettingStore} from "@/store/setting.js";
 import {hasPerm} from "@/perm/perm.js"
 import {useI18n} from "vue-i18n";
 import {setExtend} from "@/utils/day.js"

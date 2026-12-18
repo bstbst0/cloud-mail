@@ -12,7 +12,7 @@
 <script setup>
 import account from '@/layout/account/index.vue'
 import {useUiStore} from "@/store/ui.js";
-import {useSettingStore} from "@/store/setting.js";
+import {hasSiteNotice, useSettingStore} from "@/store/setting.js";
 import {computed, onBeforeUnmount, onMounted, watch} from "vue";
 import { useRoute } from 'vue-router'
 import { hasPerm } from "@/perm/perm.js"
@@ -23,27 +23,14 @@ const route = useRoute()
 let  innerWidth =  window.innerWidth
 
 let elNotification = null
+const noticeStyle = document.createElement('style')
 
 const accountShow = computed(() => {
   return uiStore.accountShow && settingStore.settings.manyEmail === 0
 })
 
 watch(() => uiStore.changeNotice, () => {
-
-  const settings = settingStore.settings
-
-  let data = {
-    notice: settings.notice,
-    noticeWidth: settings.noticeWidth,
-    noticeTitle: settings.noticeTitle,
-    noticeContent: settings.noticeContent,
-    noticeType: settings.noticeType,
-    noticeDuration: settings.noticeDuration,
-    noticePosition: settings.noticePosition,
-    noticeOffset: settings.noticeOffset
-  }
-
-  showNotice(data)
+  showNotice(settingStore.settings)
 })
 
 watch(() => uiStore.changePreview, () => {
@@ -52,7 +39,7 @@ watch(() => uiStore.changePreview, () => {
 
 function showNotice(data) {
 
-  if (data.notice === 1) {
+  if (!hasSiteNotice(data)) {
     return;
   }
 
@@ -60,18 +47,18 @@ function showNotice(data) {
     elNotification.close()
   }
 
-  const style = document.createElement('style');
-  style.innerHTML = `
+  const width = Number(data.noticeWidth)
+  noticeStyle.textContent = width > 0 && Number.isFinite(width) ? `
   .custom-notice.el-notification {
-    --el-notification-width: min(${data.noticeWidth}px,calc(100% - 30px)) !important;
+    --el-notification-width: min(${width}px,calc(100% - 30px)) !important;
   }
-  `;
+  ` : ''
 
-  document.head.appendChild(style);
+  document.head.appendChild(noticeStyle)
 
   elNotification = ElNotification({
     title: data.noticeTitle,
-    message: `<div style="width: 100%;height: 100%;">${data.noticeContent}</div>`,
+    message: data.noticeContent || '',
     type: data.noticeType === 'none' ? '' : data.noticeType,
     duration: data.noticeDuration,
     position: data.noticePosition,
@@ -87,6 +74,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  elNotification?.close()
+  noticeStyle.remove()
   window.removeEventListener('resize', handleResize)
 })
 

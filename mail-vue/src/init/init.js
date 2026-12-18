@@ -23,20 +23,12 @@ export async function init() {
 
     i18n.global.locale.value = settingStore.lang
 
-    let setting = null;
+    const userPromise = token ? loginUserInfo().catch(() => null) : null;
+    const [setting, user] = await Promise.all([websiteConfig(), userPromise]);
+    settingStore.applyWebsiteConfig(setting);
+    document.title = settingStore.settings.title;
 
     if (token) {
-        const userPromise = loginUserInfo().catch(e => {
-            console.error(e);
-            return null;
-        });
-
-        const [s, user] = await Promise.all([websiteConfig(), userPromise]);
-        setting = s;
-        settingStore.settings = setting;
-        settingStore.domainList = setting.domainList;
-        document.title = setting.title;
-
         if (user) {
             accountStore.currentAccountId = user.account.accountId;
             accountStore.currentAccount = user.account;
@@ -49,12 +41,6 @@ export async function init() {
         } else {
             localStorage.removeItem('token');
         }
-
-    } else {
-        setting = await websiteConfig();
-        settingStore.settings = setting;
-        settingStore.domainList = setting.domainList;
-        document.title = setting.title;
     }
 
     removeLoading();
@@ -70,4 +56,3 @@ function removeLoading() {
         doc.remove()
     },1000)
 }
-
