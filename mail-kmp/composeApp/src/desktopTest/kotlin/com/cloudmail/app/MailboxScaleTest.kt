@@ -1,8 +1,11 @@
 package com.cloudmail.app
 
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.respond
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.resetMain
@@ -54,6 +57,7 @@ class MailboxScaleTest {
                     populate(fixture, size)
                     fixture.reopen()
                     checkReads(fixture, size)
+                    checkPolling(fixture, size, scheduler)
                     checkOfflineViewModel(fixture, size, scheduler)
                 }
             }
@@ -131,6 +135,23 @@ class MailboxScaleTest {
                 it.cachedHtmlSource.isEmpty() && it.starred == (it.id > size - UPDATED_MESSAGES)
         }, "Unexpected summary content or stale flags")
         assertTrue(cold.text.take(512) == rows.single { it.id == size.toLong() }.text, "Stale detail preview")
+    }
+
+    private fun checkPolling(fixture: MailboxScaleFixture, size: Int, scheduler: TestCoroutineScheduler) {
+        val store = MailStore(fixture).apply { owner = OWNER }
+        val changes = (size - PAGE_SIZE + 1..size).map { message(it, revised = true) }
+        for ((operation, messages) in listOf("poll_empty" to emptyList(), "poll_existing" to changes)) {
+            val page = MailJson.encodeToString(SyncPage(messages, accounts, "poll-$operation", false))
+            HttpClient(testEngine { respond("""{"code":200,"data":$page}""") }).use { client ->
+                val repository = MailRepository(store) { ApiClient(client, SERVER) { "synthetic" } }
+                val arrived = fixture.measure(operation) {
+                    val result = CoroutineScope(Dispatchers.Main).async { repository.sync() }
+                    scheduler.runCurrent()
+                    result.getCompleted()
+                }
+                assertTrue(arrived.isEmpty(), "Polling existing mail produced a new-mail alert")
+            }
+        }
     }
 
     private fun checkOfflineViewModel(fixture: MailboxScaleFixture, size: Int, scheduler: TestCoroutineScheduler) {
