@@ -62,6 +62,16 @@ async function messageDtos(c,rows,userId) {
  return Promise.all(rows.map(row=>dto(c,row,userId,attachments.filter(a=>a.email_id===row.email_id))));
 }
 async function cursor(c,payload) { return jwtUtils.generateToken(c,{scope:'sync-v1',...payload}); }
+// Session creation is conditional on the exact credential verified during login and on
+// the user still being active, all inside the same atomic batch. A password reset or ban
+// committing after verification but before insertion revokes existing sessions through
+// the app_user_revoke trigger; without this condition the new insert would escape it.
+export function insertSession(db,userId,credential,tokenId,expiresAt,createdAt) {
+ return db.prepare(`INSERT INTO app_session(token,user_id,expires_at,created_at)
+  SELECT ?,?,?,? WHERE EXISTS(
+   SELECT 1 FROM user WHERE user_id=? AND password=? AND salt=? AND is_del=0 AND status=0
+  )`).bind(tokenId,userId,expiresAt,createdAt,userId,credential.hash,credential.salt);
+}
 const appService = {
  async login(c,params) {
   await rate(c,`login:${c.req.header('cf-connecting-ip')||'local'}`,20,300);
@@ -70,11 +80,20 @@ const appService = {
   const user = await userService.selectByEmailIncludeDel(c,email);
   if(!user||user.isDel||user.status||!await cryptoUtils.verifyPassword(password,user.salt,user.password)) throw new BizError('Invalid credentials',401);
   const tokenId = crypto.randomUUID(), expiresAt = now()+TTL;
-  await c.env.db.batch([
+  // Legacy salted SHA-256 credential verified above upgrades transparently to PBKDF2
+  // in the same transaction as session creation.
+  const upgrade = user.password.startsWith('pbkdf2-sha256$100000$') ? null : await cryptoUtils.hashPassword(password);
+  const credential = upgrade || {hash:user.password,salt:user.salt};
+  const statements = [
    c.env.db.prepare('DELETE FROM app_session WHERE user_id=? AND expires_at<=?').bind(user.userId,now()),
    c.env.db.prepare('DELETE FROM app_session WHERE token IN (SELECT token FROM app_session WHERE user_id=? ORDER BY created_at DESC,token DESC LIMIT -1 OFFSET 19)').bind(user.userId),
-   c.env.db.prepare('INSERT INTO app_session(token,user_id,expires_at,created_at) VALUES(?,?,?,?)').bind(tokenId,user.userId,expiresAt,now())
-  ]);
+  ];
+  // The credential rewrite is conditional on the exact verified values, so a concurrent
+  // password reset no-ops it; the conditional insert then also matches nothing.
+  if (upgrade) statements.push(c.env.db.prepare('UPDATE user SET password=?,salt=? WHERE user_id=? AND password=? AND salt=?').bind(upgrade.hash,upgrade.salt,user.userId,user.password,user.salt));
+  statements.push(insertSession(c.env.db,user.userId,credential,tokenId,expiresAt,now()));
+  const batch = await c.env.db.batch(statements);
+  if ((batch.at(-1)?.meta?.changes ?? 0) < 1) throw new BizError('Invalid credentials',401);
   const token = await jwtUtils.generateToken(c,{scope:'app-v1',userId:user.userId,token:tokenId},TTL);
   return {token,userId:user.userId,email:user.email,expiresAt};
  },
