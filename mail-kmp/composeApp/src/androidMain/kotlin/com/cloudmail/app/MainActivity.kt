@@ -36,7 +36,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState); enableEdgeToEdge(); AndroidFiles.bind(pick, save)
         mail = ViewModelProvider(this, object : ViewModelProvider.Factory { override fun <T : ViewModel> create(modelClass: Class<T>): T { @Suppress("UNCHECKED_CAST") return MailViewModel(AndroidPlatform(applicationContext)) as T } })[MailViewModel::class.java]
-        openedId = intent.getLongExtra("messageId", -1).takeIf { it > 0 }
+        openedId = NotificationOpenInbox.take()
         connectivity.registerDefaultNetworkCallback(callback)
         setContent {
             val state by mail.state.collectAsState()
@@ -53,6 +53,6 @@ class MainActivity : ComponentActivity() {
     }
     override fun onStart() { super.onStart(); AndroidRuntime.foreground = true }
     override fun onStop() { AndroidRuntime.foreground = false; super.onStop() }
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); openedId = intent.getLongExtra("messageId", -1).takeIf { it > 0 }; mail.refresh() }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); openedId = NotificationOpenInbox.take(); mail.refresh() }
     override fun onDestroy() { connectivity.unregisterNetworkCallback(callback); AndroidFiles.unbind(isFinishing); super.onDestroy() }
 }

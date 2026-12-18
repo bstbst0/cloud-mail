@@ -73,7 +73,9 @@ internal object MailNotifications {
             manager.createNotificationChannel(NotificationChannel("mail", "New mail", NotificationManager.IMPORTANCE_DEFAULT).apply { description = "New mail in your Cloud Mail addresses" })
             for (message in messages.filter { !it.read && !it.deleted && it.id.toString() !in seen }) {
                 val notificationId = "$owner#${message.id}".hashCode()
-                val intent = Intent(context, MainActivity::class.java).putExtra("messageId", message.id).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                val intent = Intent(context, NotificationRouteActivity::class.java)
+                    .putExtra(NotificationRouting.EXTRA_MESSAGE_ID, message.id)
+                    .putExtra(NotificationRouting.EXTRA_OWNER, owner)
                 val pending = PendingIntent.getActivity(context, notificationId, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
                 // Hide message content on the lock screen; never include body text in notifications.
                 manager.notify(notificationId, NotificationCompat.Builder(context, "mail").setSmallIcon(com.cloudmail.app.R.drawable.ic_notification)
