@@ -192,7 +192,8 @@ private fun NavigationPanel(state: AppState, showDrafts: Boolean, showSettings: 
         listOf(Triple("inbox", "Inbox", Icons.Default.Inbox), Triple("sent", "Sent", Icons.AutoMirrored.Filled.Send), Triple("star", "Starred", Icons.Default.Star)).forEach { (folder, label, icon) ->
             NavigationDrawerItem(label = { Text(label) }, selected = state.folder == folder && !showDrafts && !showSettings, onClick = { onFolder(folder) }, icon = { Icon(icon, null) }, modifier = Modifier.heightIn(min = 48.dp))
         }
-        NavigationDrawerItem(label = { Text("Drafts") }, selected = showDrafts, onClick = onDrafts, icon = { Icon(Icons.Default.Drafts, null) }, badge = { if (state.drafts.isNotEmpty()) Text(state.drafts.size.toString()) })
+        val draftCount = state.visibleDrafts().size
+        NavigationDrawerItem(label = { Text("Drafts") }, selected = showDrafts, onClick = onDrafts, icon = { Icon(Icons.Default.Drafts, null) }, badge = { if (draftCount > 0) Text(draftCount.toString()) })
         HorizontalDivider(Modifier.padding(vertical = 16.dp))
         Text("YOUR ADDRESSES", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         TextButton(onClick = { onAccount(null) }, modifier = Modifier.fillMaxWidth()) { Text("All addresses", Modifier.weight(1f)); if (state.selectedAccountId == null) Icon(Icons.Default.Check, "Selected", Modifier.size(16.dp)) }
@@ -205,15 +206,24 @@ private fun NavigationPanel(state: AppState, showDrafts: Boolean, showSettings: 
     }
 }
 
+private fun AppState.visibleDrafts() =
+    if (selectedAccountId == null) drafts else drafts.filter { it.accountId == selectedAccountId }
+
 @Composable
 private fun DraftList(state: AppState, vm: MailViewModel) {
-    if (state.drafts.isEmpty()) EmptyPane("A clean writing desk", "Saved drafts will appear here. Compose a message to get started.", Icons.Default.Edit)
+    val drafts = state.visibleDrafts()
+    if (drafts.isEmpty()) EmptyPane("No saved drafts", "Start a message to save it here.", Icons.Default.Edit)
     else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { Text("Drafts", style = MaterialTheme.typography.headlineSmall); Text("Saved on this device", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        items(state.drafts, key = { it.id }) { draft ->
+        items(drafts, key = { it.id }) { draft ->
             OutlinedCard(onClick = { vm.openDraft(draft) }, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(draft.subject.ifBlank { "(No subject)" }, style = MaterialTheme.typography.titleMedium)
+                    if (state.accounts.size > 1) {
+                        state.accounts.find { it.id == draft.accountId }?.let {
+                            Text("From: ${it.email}", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
                     Text("To: ${draft.to.ifBlank { "No recipients yet" }}", style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(draft.text.take(180), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (draft.operationId != null) Text("Delivery status: ${draft.sendStatus ?: "pending"} · Open to check", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)

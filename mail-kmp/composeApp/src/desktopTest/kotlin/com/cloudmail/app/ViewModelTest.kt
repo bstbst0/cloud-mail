@@ -14,6 +14,70 @@ class ViewModelTest {
     }).also { viewModels += it }
     @BeforeTest fun prepareMain() { Dispatchers.setMain(UnconfinedTestDispatcher()) }
     @AfterTest fun restoreMain() { viewModels.forEach { it.dispose() }; viewModels.clear(); Dispatchers.resetMain() }
+    @Test fun newMessagesUseTheSelectedAddressAndKeepOtherDraftsSeparate() = runTest {
+        val accounts = listOf(Account(1, "home@example.com"), Account(2, "work@example.com"))
+        val picked = CompletableDeferred<List<OutgoingAttachment>>()
+        val client = HttpClient(testEngine { request ->
+            val data = when {
+                request.url.encodedPath.endsWith("login") ->
+                    MailJson.encodeToString(Session("synthetic", 1, accounts.first().email, 4_000_000_000))
+                request.url.encodedPath.endsWith("sync") ->
+                    MailJson.encodeToString(SyncPage(emptyList(), accounts, "cursor", false))
+                else -> "null"
+            }
+            respond("{\"code\":200,\"data\":$data}", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        })
+        val vm = newViewModel(object : PlatformServices by TestPlatform(client) {
+            override suspend fun pickAttachments() = picked.await()
+        })
+        vm.login("https://cloud.test", accounts.first().email, "fixture")
+        runCurrent()
+        vm.setDefaultAccount(1)
+        vm.compose()
+        val first = assertNotNull(vm.state.value.composer).copy(to = "friend@example.com", text = "Private note")
+        vm.updateDraft(first)
+        vm.addAttachment()
+        runCurrent()
+        vm.closeComposer()
+        vm.setAccount(2)
+        vm.compose()
+        val second = assertNotNull(vm.state.value.composer)
+        assertNotEquals(first.id, second.id)
+        assertEquals(2L, second.accountId)
+        assertEquals("", second.text)
+        assertEquals("", second.to)
+        picked.complete(listOf(OutgoingAttachment("home.txt", "text/plain", "YQ==")))
+        runCurrent()
+        assertTrue(vm.state.value.composer!!.attachments.isEmpty())
+        vm.closeComposer()
+        assertEquals(listOf(first), vm.state.value.drafts)
+        vm.setAccount(null)
+        vm.openDraft(first)
+        assertEquals(first, vm.state.value.composer)
+        vm.discardDraft()
+        assertTrue(vm.state.value.drafts.isEmpty())
+        vm.logout()
+    }
+
+    @Test fun replyAllKeepsDirectRecipientsUniqueAndNeverCopiesBlindRecipients() {
+        val state = AppState(accounts = listOf(Account(1, "me@example.com"), Account(2, "second@example.com")))
+        val message = Message(1, 2, fromAddress = "author@example.com", subject = "Re: Notes",
+            to = listOf("Me@example.com", "other@example.com"),
+            cc = listOf("second@example.com", "OTHER@example.com", "Author@example.com"),
+            bcc = listOf("hidden@example.com"))
+        val reply = assertNotNull(newDraft("draft", state, "replyAll", message))
+        assertEquals("author@example.com", reply.to)
+        assertEquals("other@example.com", reply.cc)
+        assertEquals("", reply.bcc)
+        assertEquals(2L, reply.accountId)
+        assertEquals("Re: Notes", reply.subject)
+        val sent = message.copy(folder = "sent", to = listOf("other@example.com", "Other@example.com"))
+        val followUp = assertNotNull(newDraft("draft", state, "replyAll", sent))
+        assertEquals("other@example.com", followUp.to)
+        assertEquals("Author@example.com", followUp.cc)
+        assertNull(newDraft("draft", state, "reply", message.copy(accountId = 9)))
+    }
+
     @Test fun repeatedRefreshesCoalesceInsteadOfQueuingMailboxDownloads() = runTest {
         val release = CompletableDeferred<Unit>()
         var syncs = 0

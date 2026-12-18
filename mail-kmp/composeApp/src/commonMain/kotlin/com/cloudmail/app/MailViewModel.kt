@@ -164,6 +164,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     fun delete(message: Message) = mutate(message, "delete", true)
     fun undoDelete(message: Message) = mutate(message.copy(deleted = true), "delete", false)
     fun compose(mode: String = "new", message: Message? = null) {
+        if (_state.value.composer != null || _state.value.sending) return
         sessionScope.launch {
             try {
                 val full = message?.let { withContext(platform.cacheDispatcher) { store.message(it.id) } }
@@ -173,15 +174,10 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }
     }
     private fun composeResolved(mode: String, message: Message?) {
-        val restored = if (mode == "new") store.drafts().firstOrNull() else null
-        val account = message?.accountId?.takeIf { id -> _state.value.accounts.any { it.id == id } } ?: _state.value.defaultAccountId?.takeIf { id -> _state.value.accounts.any { it.id == id } } ?: _state.value.accounts.firstOrNull()?.id ?: return
-        val quote = message?.let { "\n\nOn ${it.receivedAt}, ${it.fromAddress} wrote:\n${it.text}" } ?: ""
-        val draft = restored ?: Draft(platform.randomId(), account,
-            to = if (mode in listOf("reply", "replyAll")) { if (message?.folder == "sent") message.to.joinToString(", ") else message?.fromAddress ?: "" } else "",
-            cc = if (mode == "replyAll") (message?.to.orEmpty() + message?.cc.orEmpty()).filter { address -> _state.value.accounts.none { it.email.equals(address, true) } && address != message?.fromAddress }.distinct().joinToString(", ") else "",
-            subject = message?.let { if (mode == "forward") "Fwd: ${it.subject}" else "Re: ${it.subject}" } ?: "",
-            text = quote, replyToId = if (mode in listOf("reply", "replyAll")) message?.id else null)
-        store.saveDraft(draft); _state.update { it.copy(composer = draft, sendStatus = draft.sendStatus) }
+        if (_state.value.composer != null || _state.value.sending) return
+        val draft = newDraft(platform.randomId(), _state.value, mode, message) ?: return
+        _state.update { it.copy(composer = draft, sendStatus = null) }
+        if (mode != "new") updateDraft(draft)
         if (mode == "forward" && message != null) sessionScope.launch {
             try {
                 require(message.attachments.size <= 10) { "A message can contain at most 10 attachments. Add the files you want to forward manually." }
@@ -198,14 +194,31 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         }
     }
     fun updateDraft(draft: Draft) {
-        if (_state.value.session == null || _state.value.composer?.id != draft.id || _state.value.accounts.none { it.id == draft.accountId } || _state.value.sending || draft.operationId != null) return
+        val current = _state.value
+        if (current.session == null || current.composer?.id != draft.id ||
+            current.accounts.none { it.id == draft.accountId } || current.sending ||
+            current.composer.operationId != null || draft.operationId != null) return
         try { validateAttachments(draft.attachments) }
         catch (error: IllegalArgumentException) { _state.update { it.copy(error = error.message) }; return }
-        store.saveDraft(draft); _state.update { it.copy(composer = draft, drafts = store.drafts()) }
+        persistDraft(draft)
     }
-    fun openDraft(draft: Draft) { _state.update { it.copy(composer = store.drafts().find { saved -> saved.id == draft.id }, sendStatus = draft.sendStatus) } }
-    fun closeComposer() { _state.update { it.copy(composer = null) } }
-    fun discardDraft() { _state.value.composer?.let { store.deleteDraft(it.id) }; publishCache(); closeComposer() }
+    fun openDraft(draft: Draft) {
+        val state = _state.value
+        if (state.sending || state.composer != null) return
+        val saved = state.drafts.find { it.id == draft.id } ?: return
+        if (state.accounts.any { it.id == saved.accountId }) {
+            _state.update { it.copy(composer = saved, sendStatus = saved.sendStatus) }
+        }
+    }
+    fun closeComposer() {
+        if (!_state.value.sending) _state.update { it.copy(composer = null, sendStatus = null) }
+    }
+    fun discardDraft() {
+        val draft = _state.value.composer ?: return
+        if (_state.value.sending || draft.operationId != null) return
+        store.deleteDraft(draft.id)
+        _state.update { state -> state.copy(composer = null, sendStatus = null, drafts = state.drafts.filterNot { it.id == draft.id }) }
+    }
     fun send() {
         val original = _state.value.composer ?: return
         if (_state.value.sending) return
@@ -213,7 +226,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         if (original.to.isBlank()) { _state.update { it.copy(error = "Add at least one recipient.") }; return }
         try { validateAttachments(original.attachments) } catch (error: IllegalArgumentException) { _state.update { it.copy(error = error.message) }; return }
         val draft = original.copy(operationId = platform.randomId(), sendStatus = "pending")
-        store.saveDraft(draft); _state.update { it.copy(composer = draft, sending = true, sendStatus = "pending") }
+        persistDraft(draft, sending = true)
         sessionScope.launch {
             try { val result = repository.send(draft); currentCoroutineContext().ensureActive(); handleSendResult(draft, result) }
             catch (error: Throwable) {
@@ -221,20 +234,47 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 if (error is CancellationException) throw error
                 val definitive = error is MailException && error.code in listOf(400, 403, 404, 413, 422)
                 val saved = if (definitive) draft.copy(operationId = null, sendStatus = "failed") else draft.copy(sendStatus = "uncertain")
-                store.saveDraft(saved); _state.update { it.copy(composer = saved, sending = false, sendStatus = saved.sendStatus) }; report(error)
+                persistDraft(saved)
+                report(error)
             }
         }
     }
     fun checkSendStatus() {
+        if (_state.value.sending) return
         val draft = _state.value.composer ?: return
         val id = draft.operationId ?: return
         sessionScope.launch { _state.update { it.copy(sending = true) }; try { val result = repository.sendStatus(id); currentCoroutineContext().ensureActive(); handleSendResult(draft, result) } catch (error: Throwable) { report(error) } }
     }
-    private fun handleSendResult(draft: Draft, result: SendResult) {
-        if (result.status == "sent") { store.deleteDraft(draft.id); _state.update { it.copy(composer = null, sending = false, sendStatus = "sent") }; refresh() }
-        else { val persisted = draft.copy(sendStatus = result.status, operationId = if (result.status == "failed") null else draft.operationId); store.saveDraft(persisted); _state.update { it.copy(composer = persisted, sending = false, sendStatus = result.status, error = "Send status: ${result.status}. Check status before creating another message.") } }
+    private fun persistDraft(draft: Draft, sending: Boolean = false) {
+        store.saveDraft(draft)
+        _state.update { state ->
+            state.copy(composer = draft, sending = sending, sendStatus = draft.sendStatus,
+                drafts = listOf(draft) + state.drafts.filterNot { it.id == draft.id })
+        }
     }
-    fun addAttachment() { sessionScope.launch { try { val picked = platform.pickAttachments(); currentCoroutineContext().ensureActive(); _state.value.composer?.let { draft -> validateAttachments(draft.attachments + picked); updateDraft(draft.copy(attachments = draft.attachments + picked)) } } catch (error: Throwable) { report(error) } } }
+    private fun handleSendResult(draft: Draft, result: SendResult) {
+        if (result.status == "sent") {
+            store.deleteDraft(draft.id)
+            _state.update { state -> state.copy(composer = null, sending = false, sendStatus = "sent",
+                drafts = state.drafts.filterNot { it.id == draft.id }) }
+            refresh()
+        } else {
+            persistDraft(draft.copy(sendStatus = result.status,
+                operationId = if (result.status == "failed") null else draft.operationId))
+            _state.update { it.copy(error = "Send status: ${result.status}. Check status before creating another message.") }
+        }
+    }
+    fun addAttachment() {
+        val id = _state.value.composer?.id ?: return
+        sessionScope.launch {
+            try {
+                val picked = platform.pickAttachments()
+                currentCoroutineContext().ensureActive()
+                val draft = _state.value.composer?.takeIf { it.id == id } ?: return@launch
+                if (picked.isNotEmpty()) updateDraft(draft.copy(attachments = draft.attachments + picked))
+            } catch (error: Throwable) { report(error) }
+        }
+    }
     fun removeAttachmentAt(index: Int) { _state.value.composer?.let { draft -> updateDraft(draft.copy(attachments = draft.attachments.filterIndexed { i, _ -> i != index })) } }
     fun removeAttachment(name: String) { _state.value.composer?.let { updateDraft(it.copy(attachments = it.attachments.filterNot { attachment -> attachment.name == name })) } }
     private fun attachment(attachment: Attachment, action: String) {
