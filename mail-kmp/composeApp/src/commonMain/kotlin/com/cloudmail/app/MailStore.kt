@@ -79,8 +79,9 @@ class MailStore(private val platform: PlatformServices) {
     }
 
     // A nested slice query must use the same connection and snapshot as the outer cursor.
-    private inline fun <reified T : Any> forEachEntry(kind: String, crossinline consume: (T) -> Unit) = db.transaction {
-        val partition = owner
+    private inline fun <reified T : Any> forEachEntry(
+        kind: String, partition: String = owner, crossinline consume: (T) -> Unit
+    ) = db.transaction {
         db.cacheQueries.entries(WINDOW_BYTES, partition, kind) { id, byteCount, payload ->
             decode<T>(partition, kind, id, byteCount, payload)?.let(consume)
             Unit
@@ -92,11 +93,49 @@ class MailStore(private val platform: PlatformServices) {
     }
     private inline fun <reified T> put(kind: String, id: String, data: T) { db.cacheQueries.upsert(owner, kind, id, platform.encrypt(MailJson.encodeToString(data).encodeToByteArray())) }
     fun messages() = all<Message>("message")
-    /** Decode one row at a time; list UI never retains every full HTML body. */
-    fun summaries(search: MailSearch? = null): List<Message> = buildList {
-        forEachEntry<Message>("message") { message ->
-            if (search == null || search.matches(message)) add(message.summary())
+    // Android reserves the writer on transaction start. Read at most 512 KiB or one large
+    // envelope per transaction, then release the lock before asking the Keystore to decrypt.
+    private fun scanMessages(partition: String, consume: (Message) -> Unit): Boolean {
+        val revision = db.cacheQueries.mailboxRevision(partition).executeAsOneOrNull()
+        var after = ""
+        while (true) {
+            val payloads = db.transactionWithResult {
+                if (!revision.contentEquals(db.cacheQueries.mailboxRevision(partition).executeAsOneOrNull())) {
+                    return@transactionWithResult null
+                }
+                val sizes = db.cacheQueries.messageSizes(partition, after).executeAsList()
+                val first = sizes.firstOrNull() ?: return@transactionWithResult emptyList<ByteArray>()
+                if (first.byteCount > WINDOW_BYTES) {
+                    after = first.id
+                    return@transactionWithResult listOf(checkNotNull(largePayload(partition, "message", first.id)))
+                }
+                var bytes = 0L
+                for (entry in sizes) {
+                    bytes += entry.byteCount
+                    if (bytes > WINDOW_BYTES) break
+                    after = entry.id
+                }
+                db.cacheQueries.messagePayloads(partition, first.id, after).executeAsList()
+            }
+            if (payloads == null) return false
+            if (payloads.isEmpty()) return true
+            for (bytes in payloads) consume(MailJson.decodeFromString<Message>(platform.decrypt(bytes).decodeToString()))
         }
+    }
+
+    fun summaries(search: MailSearch? = null): List<Message> {
+        val partition = owner
+        val rows = mutableListOf<Message>()
+        fun include(message: Message) {
+            if (search == null || search.matches(message)) rows.add(message.summary())
+        }
+        // Never publish a mixed revision. Retry a racing update once before taking a single snapshot.
+        repeat(2) {
+            if (scanMessages(partition, ::include)) return rows
+            rows.clear()
+        }
+        forEachEntry<Message>("message", partition, ::include)
+        return rows
     }
     fun message(id: Long): Message? = one("message", id.toString())
     fun messageIds() = db.cacheQueries.entryIds(owner, "message").executeAsList().mapNotNull { it.toLongOrNull() }.toSet()

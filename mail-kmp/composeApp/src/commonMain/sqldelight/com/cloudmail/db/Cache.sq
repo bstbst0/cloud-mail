@@ -10,7 +10,13 @@ CREATE TABLE encrypted_entry (
 entries:
 SELECT id, length(payload) AS byteCount,
        CASE WHEN length(payload) <= :window THEN payload ELSE CAST('' AS BLOB) END AS payload
-FROM encrypted_entry WHERE owner = :owner AND kind = :kind;
+FROM encrypted_entry WHERE owner = :owner AND kind = :kind ORDER BY id;
+messageSizes:
+SELECT id, length(payload) AS byteCount FROM encrypted_entry
+WHERE owner = ? AND kind = 'message' AND id > ? ORDER BY id LIMIT 128;
+messagePayloads:
+SELECT payload FROM encrypted_entry
+WHERE owner = ? AND kind = 'message' AND id BETWEEN ? AND ? ORDER BY id;
 entry:
 SELECT length(payload) AS byteCount,
        CASE WHEN length(payload) <= :window THEN payload ELSE CAST('' AS BLOB) END AS payload

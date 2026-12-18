@@ -100,6 +100,11 @@ class DesktopPersistenceTest {
                 assertEquals(listOf("previous", "previous"), snapshot.map { it.subject })
                 assertTrue(last.html == snapshot.last().html)
                 assertEquals(next.map { it.subject }, reader.messages().sortedBy { it.id }.map { it.subject })
+
+                writer.merge(SyncPage(listOf(first, last), accounts, "before", false, reset = true))
+                concurrentCommit = { writer.merge(SyncPage(next, accounts, "after", false, reset = true)) }
+                assertEquals(next.map { it.summary() }, reader.summaries().sortedBy { it.id })
+                assertNull(concurrentCommit)
             }
         } finally {
             readDriver.close()

@@ -49,6 +49,37 @@ class LargeCacheTest : InstrumentationTestCase() {
         check(cache.cursor() == "two")
     }
 
+    fun testSyncCanCommitWhileMailboxPreviewsDecrypt() = withCache { writer ->
+        val accounts = listOf(Account(1, "reader@example.invalid"))
+        val before = (1L..130L).map { Message(it, 1, subject = "Original $it") }
+        val replacement = Message(7, 1, subject = "Updated", html = "x".repeat(600_000))
+        writer.merge(SyncPage(before, accounts, "original", false))
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            platform.databaseDriver().use { driver ->
+                var firstRead = true
+                val reader = MailStore(object : PlatformServices by platform {
+                    override fun databaseDriver() = driver
+                    override fun decrypt(bytes: ByteArray): ByteArray {
+                        if (firstRead) {
+                            firstRead = false
+                            executor.submit {
+                                writer.merge(SyncPage(listOf(replacement), accounts, "changed", false, reset = true))
+                            }.get(10, TimeUnit.SECONDS)
+                        }
+                        return platform.decrypt(bytes)
+                    }
+                }).apply { owner = writer.owner }
+                check(reader.summaries() == listOf(replacement.summary()))
+                check(!firstRead)
+                check(reader.message(7) == replacement)
+            }
+        } finally {
+            executor.shutdownNow()
+            executor.awaitTermination(10, TimeUnit.SECONDS)
+        }
+    }
+
     fun testConcurrentBackgroundSyncAndOfflineActions() = withCache { foreground ->
         platform.databaseDriver().use { driver ->
             val background = MailStore(object : PlatformServices by platform {
