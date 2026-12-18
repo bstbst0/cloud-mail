@@ -218,7 +218,13 @@ class MailStore(private val platform: PlatformServices) {
         }
         writeMessage(applyAction(saved ?: fallback, action))
     }
-    fun acknowledge(action: PendingAction, message: Message) = db.transaction { db.cacheQueries.remove(owner, "action", action.operationId); saveMessage(message) }
+    fun acknowledge(action: PendingAction, message: Message) = db.transaction {
+        db.cacheQueries.remove(owner, "action", action.operationId)
+        // Most acknowledgements match the optimistic row exactly. Confirm the full
+        // record under the same write lock before skipping its encrypted page write.
+        if (!message.deleted && previews != null && message(message.id) == message) return@transaction
+        saveMessage(message)
+    }
     fun dropAction(action: PendingAction) = db.cacheQueries.remove(owner, "action", action.operationId)
     fun saveMessage(message: Message) = db.transaction {
         db.cacheQueries.reserveMailboxWrite(owner)
@@ -303,14 +309,18 @@ class MailStore(private val platform: PlatformServices) {
                     remote.copy(html = reusable.html, cachedHtmlSource = reusable.cachedHtmlSource)
                 } else remote
                 if (remote.id !in revokedIds) queued[remote.id].orEmpty().forEach { merged = applyAction(merged, it) }
-                put("message", merged.id.toString(), merged)
-                changes?.add(merged.summary())
+                if (page.reset || merged != cached) {
+                    put("message", merged.id.toString(), merged)
+                    changes?.add(merged.summary())
+                }
                 if (cached == null && !merged.deleted) inserted += merged.id
             }
         }
         page.messages.forEach(::applyPageMessage)
 
-        if (page.reset || revokedIds.isNotEmpty() || page.messages.isNotEmpty()) markChanged(prior, changes, page.reset)
+        if (page.reset || revokedIds.isNotEmpty() || (page.messages.isNotEmpty() && changes?.isEmpty() != true)) {
+            markChanged(prior, changes, page.reset)
+        }
         put("cursor", "cursor", page.cursor)
         if (startReplay) db.cacheQueries.clearKind(owner, "arrival")
         if (!page.hasMore || startReplay) put("replay", "replay", page.hasMore)

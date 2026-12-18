@@ -89,6 +89,31 @@ class MailboxPreviewsTest {
         assertEquals(mapOf(first.id to first.summary()), open().mailbox())
     }
 
+    @Test fun matchingAcknowledgementAndSyncDoNotRewritePagesOrDiscardNewBodies() = exercise {
+        val writer = open()
+        seed(writer)
+        val row = original.first()
+        val action = PendingAction("star", row.id, "star", true)
+        writer.queue(action, row)
+        val token = queries.mailboxRevision("reader").executeAsOne()
+        var writes = 0
+        onWrite = { writes++ }
+        val acknowledged = row.copy(starred = true)
+        writer.acknowledge(action, acknowledged)
+        assertEquals(0, writes)
+        assertTrue(writer.pending().isEmpty())
+        writer.merge(SyncPage(listOf(acknowledged), accounts, "confirmed", false))
+        assertEquals("confirmed", writer.cursor())
+        assertContentEquals(token, queries.mailboxRevision("reader").executeAsOne())
+        assertEquals(acknowledged.summary(), open().mailbox()[row.id])
+        val read = PendingAction("read", row.id, "read", true)
+        writer.queue(read, acknowledged)
+        val edited = acknowledged.copy(read = true, html = "Changed body")
+        writer.acknowledge(read, edited)
+        assertEquals(edited, open().message(row.id))
+        assertEquals(edited.summary(), open().mailbox()[row.id])
+    }
+
     @Test fun corruptMissingAndLegacyPagesRebuildFromAuthoritativeRows() = exercise {
         val writer = open()
         seed(writer)
