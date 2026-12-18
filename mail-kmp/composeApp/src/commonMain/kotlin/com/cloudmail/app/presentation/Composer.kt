@@ -12,8 +12,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -36,7 +39,14 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
     fun saveRich(next: RichText) { rich = next; vm.updateDraft(draft.copy(text = next.text, html = next.html())) }
     Dialog(onDismissRequest = { if (!state.sending) vm.closeComposer() }, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = !state.sending, dismissOnClickOutside = !state.sending)) {
         Surface(Modifier.widthIn(max = 840.dp).fillMaxWidth().heightIn(max = 960.dp).padding(12.dp), shape = MaterialTheme.shapes.large, tonalElevation = 4.dp) {
-            Column(Modifier.imePadding()) {
+            val focus = LocalFocusManager.current
+            Column(Modifier.imePadding().onPreviewKeyEvent { event ->
+                // Multiline text fields otherwise insert a literal tab before focus can move.
+                if (event.type != KeyEventType.KeyDown || event.key != Key.Tab ||
+                    event.isCtrlPressed || event.isAltPressed || event.isMetaPressed
+                ) return@onPreviewKeyEvent false
+                focus.moveFocus(if (event.isShiftPressed) FocusDirection.Previous else FocusDirection.Next)
+            }) {
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val compact = maxWidth < 360.dp * LocalDensity.current.fontScale || (draft.operationId != null && maxWidth < 480.dp)
                     val sendAction: @Composable () -> Unit = {
@@ -117,7 +127,14 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                             supportingText = "Hidden from other recipients",
                         ) { vm.updateDraft(draft.copy(bcc = it)) }
                     }
-                    OutlinedTextField(draft.subject, { vm.updateDraft(draft.copy(subject = it)) }, Modifier.fillMaxWidth().onFocusChanged { onEditing(it.isFocused) }, label = { Text("Subject") }, enabled = editable)
+                    OutlinedTextField(
+                        value = draft.subject,
+                        onValueChange = { vm.updateDraft(draft.copy(subject = it)) },
+                        modifier = Modifier.fillMaxWidth().onFocusChanged { onEditing(it.isFocused) },
+                        label = { Text("Subject") },
+                        singleLine = true,
+                        enabled = editable
+                    )
                     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                             listOf(Triple("b", "Bold selected text", Icons.Default.FormatBold), Triple("i", "Italic selected text", Icons.Default.FormatItalic), Triple("u", "Underline selected text", Icons.Default.FormatUnderlined)).forEach { (tag, label, icon) ->

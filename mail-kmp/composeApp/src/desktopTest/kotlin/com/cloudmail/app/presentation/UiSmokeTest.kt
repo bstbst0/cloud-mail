@@ -22,10 +22,45 @@ import io.ktor.http.*
 import java.io.File
 import java.util.UUID
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import org.jetbrains.skia.Image
 
 class UiSmokeTest {
+    @Test fun composerTabsThroughFieldsAndActionsWithoutEditingTheDraft() =
+        runDesktopComposeUiTest(width = 1280, height = 900) {
+            val vm = MailViewModel(UiPlatform())
+            setContent { TestApp(vm) }
+            vm.login("https://fixture.example", "reader@example.com", "test-only-password")
+            waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
+            onNodeWithText("Compose").performClick()
+            val subject = onNodeWithText("Subject")
+            val attach = onNodeWithContentDescription("Add attachments")
+            val body = onNodeWithText("Message")
+            subject.performClick().performTextInput("Tab test")
+            subject.performKeyInput { pressKey(Key.Tab) }
+            attach.assertIsFocused().performKeyInput { pressKey(Key.Tab) }
+            body.assertIsFocused().performKeyInput {
+                keyDown(Key.ShiftLeft)
+                pressKey(Key.Tab)
+                keyUp(Key.ShiftLeft)
+            }
+            attach.assertIsFocused().performKeyInput {
+                keyDown(Key.ShiftLeft)
+                pressKey(Key.Tab)
+                keyUp(Key.ShiftLeft)
+            }
+            subject.assertIsFocused()
+            body.performClick().performTextInput("Body")
+            body.performKeyInput { pressKey(Key.Tab) }
+            onNodeWithText("Discard draft").assertIsFocused().performKeyInput { pressKey(Key.Tab) }
+            onNodeWithText("Save & close").assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+            waitUntil(timeoutMillis = 10_000) { vm.state.value.composer == null }
+            val saved = vm.state.value.drafts.single()
+            assertEquals("Tab test", saved.subject)
+            assertEquals("Body", saved.text)
+        }
+
     @Test fun resizingAcrossNavigationModesDoesNotOpenOrLeaveAnInvisibleDrawer() =
         runDesktopComposeUiTest(width = 1280, height = 900) {
             val vm = MailViewModel(UiPlatform())

@@ -19,8 +19,10 @@ import com.cloudmail.app.*
 internal fun SettingsScreen(state: AppState, vm: MailViewModel) {
     var logout by remember { mutableStateOf(false) }
     var licenses by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp).widthIn(max = 760.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        Text("Make room for your workflow", style = MaterialTheme.typography.headlineSmall)
+    Column(
+        Modifier.widthIn(max = 808.dp).fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
         SectionTitle("Appearance")
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf("system", "light", "dark").forEach { theme -> FilterChip(selected = state.theme == theme, onClick = { vm.updateSettings(theme, state.textScale, state.remoteImages) }, label = { Text(theme.replaceFirstChar { it.uppercase() }) }) } }
         SettingSwitch("Dynamic color", "Use your system wallpaper colors on supported Android devices.", state.dynamicColor) { vm.updateSettings(state.theme, state.textScale, state.remoteImages, it) }
