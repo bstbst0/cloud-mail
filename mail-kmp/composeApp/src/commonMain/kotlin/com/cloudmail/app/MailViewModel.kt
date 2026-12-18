@@ -458,7 +458,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
             (active.fixedSender && active.accountId != draft.accountId)) return
         try { validateAttachments(draft.attachments) }
         catch (error: IllegalArgumentException) { _state.update { it.copy(error = error.message) }; return }
-        persistDraft(draft)
+        persistDraft(draft.copy(keptNewerVersion = false))
     }
     fun openDraft(draft: Draft) {
         val state = _state.value

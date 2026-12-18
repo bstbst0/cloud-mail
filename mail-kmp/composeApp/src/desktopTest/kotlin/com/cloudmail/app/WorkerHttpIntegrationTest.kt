@@ -135,6 +135,27 @@ class WorkerHttpIntegrationTest {
                 one.sync()
                 two.sync()
                 assertTrue(firstApi.draftIndex().drafts.none { it.id == remoteId })
+
+                val stale = localDraft.copy(id = id(), subject = "Discard on device one")
+                store.saveDraft(stale)
+                one.sync()
+                two.sync()
+                val sharedId = assertNotNull(store.draftLink(stale.id)).remoteId
+                val newer = otherStore.drafts().single { otherStore.draftLink(it.id)?.remoteId == sharedId }
+                    .copy(subject = "Keep edits from device two")
+                store.discardDraft(stale.id)
+                otherStore.saveDraft(newer)
+                two.sync()
+                one.sync()
+                assertNull(store.draft(stale.id))
+                val kept = store.drafts().single { store.draftLink(it.id)?.remoteId == sharedId }
+                assertEquals(newer.copy(id = kept.id, keptNewerVersion = true), kept)
+                assertEquals(newer.subject, secondApi.draft(sharedId).draft?.subject)
+                store.discardDraft(kept.id)
+                one.sync()
+                two.sync()
+                assertTrue(secondApi.draft(sharedId).deleted)
+                assertNull(otherStore.draft(newer.id))
             }
 
             val subject = "Native HTTP E2E ${UUID.randomUUID()}"

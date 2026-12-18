@@ -88,6 +88,12 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                     if (draft.operationId != null || draft.sendStatus == "failed") {
                         DeliveryStatus(draft, state, vm)
                     }
+                    if (draft.keptNewerVersion && !draft.needsReview && draft.operationId == null) {
+                        Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.tertiaryContainer) {
+                            Text("Another device saved changes. You discarded the older version of this draft.",
+                                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
+                        }
+                    }
                     if (draft.needsReview) {
                         Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.tertiaryContainer) {
                             Column(Modifier.padding(16.dp)) {
@@ -208,7 +214,7 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
         title = { Text("Discard this draft?") },
         text = {
             Text(if (draft.id in state.linkedDrafts || (state.syncDrafts && !draft.needsReview && !draft.localFilesOrForward))
-                "This draft will be removed here and from other devices on the next sync."
+                "The next sync will remove this draft from your devices. Newer edits on another device will be kept."
             else "The saved message and its attachments will be removed from this device.")
         },
         confirmButton = { TextButton(onClick = { discard = false; vm.discardDraft() }) { Text("Discard", color = MaterialTheme.colorScheme.error) } },
@@ -221,6 +227,7 @@ internal fun Draft.saveLabel(state: AppState) = when {
     serverUncertain -> "Delivery unconfirmed"
     sendStatus == "missing" -> "Delivery needs attention"
     operationId != null -> "Delivery pending"
+    keptNewerVersion -> "Newer version kept"
     !state.syncDrafts && id in state.linkedDrafts -> "Draft sync paused"
     localFilesOrForward || !state.syncDrafts -> "Saved on this device"
     id in state.syncedDrafts -> "Draft synced"

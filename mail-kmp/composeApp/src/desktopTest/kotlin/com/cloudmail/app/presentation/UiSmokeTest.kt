@@ -158,6 +158,26 @@ class UiSmokeTest {
             kotlin.test.assertEquals(top, row.fetchSemanticsNode().positionInRoot.y)
         }
 
+    @Test fun compactComposerExplainsWhyANewerDraftWasKept() = runDesktopComposeUiTest(width = 420, height = 780) {
+        val vm = MailViewModel(UiPlatform())
+        val draft = Draft("newer", 1, to = "team@example.invalid", subject = "Project update",
+            text = "The meeting is now on Thursday.", keptNewerVersion = true)
+        val state = AppState(accounts = listOf(Account(1, "reader@example.invalid")),
+            composer = draft, drafts = listOf(draft), syncDrafts = true, linkedDrafts = setOf(draft.id))
+        setContent {
+            DisposableEffect(vm) { onDispose { vm.dispose() } }
+            Composer(draft, state, vm) {}
+        }
+        onNodeWithText("Newer version kept").assertIsDisplayed()
+        onNodeWithText("Another device saved changes", substring = true).assertIsDisplayed()
+        onNodeWithText(draft.subject).assertIsDisplayed()
+        screenshot("newer-draft-compact")
+        onNodeWithText("Discard draft").performClick()
+        onNodeWithText("Newer edits on another device will be kept.", substring = true).assertIsDisplayed()
+        onNodeWithText("Keep editing").performClick()
+        onNodeWithText(draft.subject).assertIsDisplayed()
+    }
+
     @Test fun compactLoginReadComposeAndSettings() = runDesktopComposeUiTest(width = 420, height = 780) {
         val platform = UiPlatform()
         val vm = MailViewModel(platform)

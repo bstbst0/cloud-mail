@@ -121,7 +121,11 @@ class DraftSyncTest {
     }
 
     @Test fun discardWithAnUnconfirmedUploadRetainsOnlyIdentityAndRemovesOnlyItsOwnWrite() = runTest {
-        for (otherEdit in listOf(false, true)) {
+        for ((status, otherEdit) in listOf(
+            HttpStatusCode.ServiceUnavailable to false,
+            HttpStatusCode.ServiceUnavailable to true,
+            HttpStatusCode.Conflict to true
+        )) {
             var visible = false
             var deletes = 0
             lateinit var store: MailStore
@@ -133,10 +137,11 @@ class DraftSyncTest {
                     request.method == HttpMethod.Put -> {
                         put = MailJson.decodeFromString<PutDraft>((request.body as TextContent).text)
                         store.discardDraft(local.id)
-                        respond("", HttpStatusCode.ServiceUnavailable)
+                        respond("", status)
                     }
                     request.method == HttpMethod.Get -> ok(DraftRecord(put.draft.id, 1, false,
-                        put.draft, if (otherEdit) "different-operation" else put.operationId))
+                        if (otherEdit) put.draft.copy(text = "Saved elsewhere") else put.draft,
+                        if (otherEdit) "different-operation" else put.operationId))
                     request.method == HttpMethod.Delete -> {
                         deletes++
                         val deletion = MailJson.decodeFromString<DeleteDraft>((request.body as TextContent).text)
@@ -150,7 +155,7 @@ class DraftSyncTest {
                 store = store(it)
                 store.saveDraft(local)
                 val sync = store.coordinator(it)
-                assertFailsWith<MailException> { sync.sync() }
+                if (status == HttpStatusCode.Conflict) sync.sync() else assertFailsWith<MailException> { sync.sync() }
                 sync.sync()
                 val discarded = assertNotNull(store.draftLink(local.id))
                 assertNull(discarded.upload)
@@ -159,8 +164,56 @@ class DraftSyncTest {
                 visible = true
                 sync.sync()
                 assertEquals(if (otherEdit) 0 else 1, deletes)
-                assertTrue(store.draftLinks().isEmpty())
-                assertTrue(store.drafts().isEmpty())
+                assertNull(store.draftLink(local.id))
+                assertNull(store.draft(local.id))
+                if (otherEdit) {
+                    val kept = store.drafts().single()
+                    assertEquals("Saved elsewhere", kept.text)
+                    assertTrue(kept.keptNewerVersion)
+                    assertEquals(put.draft.id, store.draftLink(kept.id)?.remoteId)
+                } else {
+                    assertTrue(store.draftLinks().isEmpty())
+                    assertTrue(store.drafts().isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test fun discardPreservesANewerVersionIncludingWhenDeleteRacesAnEdit() = runTest {
+        for (race in listOf(false, true)) {
+            var version = if (race) 1L else 2L
+            var deletes = 0
+            val client = HttpClient(testEngine { request ->
+                when {
+                    request.url.parameters["view"] == "active" -> ok(index.copy(drafts = listOf(DraftRef(remote, version))))
+                    request.method == HttpMethod.Get -> ok(DraftRecord(remote, version, false,
+                        local.bodyFor(remote).copy(text = "Other device $version"), "newer-version"))
+                    request.method == HttpMethod.Delete -> {
+                        assertEquals(1L, MailJson.decodeFromString<DeleteDraft>((request.body as TextContent).text).version)
+                        deletes++
+                        version = 2
+                        respond("", HttpStatusCode.Conflict)
+                    }
+                    else -> error("Unexpected upload")
+                }
+            })
+            client.use {
+                val store = store(it)
+                store.saveDraft(local)
+                store.linkDraft(link)
+                store.discardDraft(local.id)
+                if (race) assertTrue(store.coordinator(it).sync())
+                val sync = store.coordinator(it)
+                assertFalse(sync.sync())
+                assertNull(store.draft(local.id))
+                val kept = store.drafts().single()
+                assertEquals("Other device 2", kept.text)
+                assertTrue(kept.keptNewerVersion)
+                assertEquals(link.copy(localId = kept.id, version = 2), store.draftLinks().single())
+                version = 3
+                assertFalse(sync.sync())
+                assertEquals(kept.copy(text = "Other device 3"), store.drafts().single())
+                assertEquals(if (race) 1 else 0, deletes)
             }
         }
     }

@@ -114,8 +114,7 @@ internal class DraftSync(
             return true
         }
         if (draft == null) {
-            if (remoteVersion != null) discard(link, remoteVersion)
-            return false
+            return remoteVersion != null && discard(link, remoteVersion)
         }
         if (link.upload != null) {
             if (!commitUpload(link)) return true
@@ -153,15 +152,22 @@ internal class DraftSync(
         checkSession()
         if (record.id != ref.id || record.version < ref.version) invalidResponse()
         if (record.deleted) return
-        val body = record.draft?.takeIf { it.id == ref.id } ?: invalidResponse()
+        saveRemote(record, epoch, prior)
+    }
+
+    private fun saveRemote(record: DraftRecord, epoch: String, prior: DraftLink?) {
+        val body = record.draft?.takeIf { it.id == record.id } ?: invalidResponse()
         store.draftTransaction {
             if (store.accounts().none { it.id == body.accountId }) return@draftTransaction
             if (prior != null && (store.draftLink(prior.localId) != prior || editing() == prior.localId)) {
                 return@draftTransaction
             }
-            val localId = prior?.localId ?: newId()
-            store.writeDraft(body.local(localId))
-            store.linkDraft(DraftLink(localId, ref.id, body.accountId, epoch, record.version, dirty = false))
+            val previous = prior?.let { store.draft(it.localId) }
+            val discarded = prior != null && previous == null
+            if (discarded) store.unlinkDraft(prior.localId)
+            val localId = previous?.id ?: newId()
+            store.writeDraft(body.local(localId).copy(keptNewerVersion = discarded || previous?.keptNewerVersion == true))
+            store.linkDraft(DraftLink(localId, record.id, body.accountId, epoch, record.version, dirty = false))
         }
     }
 
@@ -201,7 +207,10 @@ internal class DraftSync(
             if (error.code == 409) {
                 // Replaying a previous attempt may refer to a draft already sent and retired.
                 if (canRefreshId && error.reason == "draft_generation_expired") throw error
-                conflict(link)
+                store.draftTransaction {
+                    // Discard may have replaced this upload with a conditional delete in flight.
+                    if (store.draftLink(link.localId)?.upload == request) conflict(link)
+                }
                 return false
             }
             if (error.code == 404 && error.reason == "draft_target_missing") {
@@ -230,21 +239,25 @@ internal class DraftSync(
         return true
     }
 
-    private suspend fun discard(link: DraftLink, remoteVersion: Long) {
+    private suspend fun discard(link: DraftLink, remoteVersion: Long): Boolean {
         var version = link.version
         if (version != remoteVersion) {
             // An interrupted save may have completed just before the user discarded the draft.
             val record = client.draft(link.remoteId)
             checkSession()
-            if (record.id != link.remoteId) invalidResponse()
-            if (link.discardedUploadId == null || record.operationId != link.discardedUploadId ||
-                record.version != version + 1 || record.deleted) {
+            if (record.id != link.remoteId || record.version < remoteVersion) invalidResponse()
+            if (record.deleted) {
                 store.unlinkDraft(link.localId)
-                return
+                return false
+            }
+            if (link.discardedUploadId == null || record.operationId != link.discardedUploadId ||
+                record.version != version + 1) {
+                saveRemote(record, link.epoch, link)
+                return false
             }
             version = record.version
         }
-        remove(link.copy(version = version))
+        return !remove(link.copy(version = version))
     }
 
     /** Persist the conditional DELETE before HTTP so a lost claim response is safe to replay. */
@@ -259,8 +272,8 @@ internal class DraftSync(
         val result = try { client.deleteDraft(link.remoteId, request) } catch (error: MailException) {
             checkSession()
             if (error.code !in listOf(404, 409)) throw error
-            if (error.code == 409 && pending.discardedUploadId != null && store.draft(link.localId) == null) {
-                // A pending save may have won after the index read. Check its identity next pass.
+            if (error.code == 409 && store.draft(link.localId) == null) {
+                // Keep the discard identity until we can distinguish a late save from a newer edit.
                 return false
             }
             conflict(link)
