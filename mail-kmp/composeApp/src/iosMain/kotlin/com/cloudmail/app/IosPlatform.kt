@@ -123,3 +123,4 @@ internal fun ByteArray.nsData(): NSData = if (isEmpty()) NSData() else usePinned
 actual fun createPlatformServices(): PlatformServices = IosPlatform()
 actual fun platformColorScheme(dark: Boolean, dynamic: Boolean): androidx.compose.material3.ColorScheme? = null
 actual fun supportsHtmlRenderer(): Boolean = true
+actual fun supportsDynamicColor(): Boolean = false

@@ -5,6 +5,9 @@ package com.cloudmail.app.presentation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateOf
@@ -24,9 +27,52 @@ import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import org.jetbrains.skia.Image
 
 class UiSmokeTest {
+    @Test fun wideSettingsScrollsFromTheRightMarginAndKeepsLargeNavigationLabelsReadable() =
+        runDesktopComposeUiTest(width = 2020, height = 740) {
+            val vm = MailViewModel(UiPlatform())
+            setContent { TestApp(vm) }
+            vm.login("https://fixture.example", "reader@example.com", "test-only-password")
+            waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
+            onNodeWithText("Settings").performClick()
+            onNodeWithText("Dynamic color").assertDoesNotExist()
+            val slider = onNodeWithContentDescription("Text size").assertIsDisplayed()
+            slider.performMouseInput {
+                moveTo(Offset(width * .23f, height / 2f))
+                press()
+                moveTo(center)
+                moveTo(Offset(width - 8f, height / 2f))
+                release()
+            }
+            waitUntil(timeoutMillis = 10_000) { vm.state.value.textScale == 1.5f }
+            onNodeWithText("Text size · 150%").assertIsDisplayed()
+            onAllNodesWithText("reader@example.com").filterToOne(isSelected()).assertExists()
+            screenshot("settings-wide-large-font")
+            onNodeWithText("Inbox").performClick()
+            for (label in listOf("Cloud Mail", "reader@example.com")) {
+                val layouts = mutableListOf<TextLayoutResult>()
+                onNodeWithText(label, useUnmergedTree = true)
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                val layout = layouts.single()
+                assertEquals(1, layout.lineCount, label)
+                assertFalse(layout.isLineEllipsized(0), label)
+                assertFalse(layout.hasVisualOverflow, label)
+            }
+            onNodeWithText("Settings").performClick()
+            val appearance = onNodeWithText("Appearance")
+            val top = appearance.fetchSemanticsNode().positionInRoot.y
+            onRoot().performMouseInput {
+                moveTo(Offset(width - 8f, height / 2f))
+                scroll(4f)
+            }
+            waitForIdle()
+            assertTrue(appearance.fetchSemanticsNode().positionInRoot.y < top)
+            onNodeWithText("Open source licenses").performScrollTo().assertIsDisplayed()
+        }
+
     @Test fun composerTabsThroughFieldsAndActionsWithoutEditingTheDraft() =
         runDesktopComposeUiTest(width = 1280, height = 900) {
             val vm = MailViewModel(UiPlatform())
@@ -248,7 +294,7 @@ class UiSmokeTest {
         screenshot("settings-compact-large-font")
         vm.compose()
         waitUntil(timeoutMillis = 10_000) { vm.state.value.composer != null }
-        waitForIdle()
+        waitUntilExactlyOneExists(hasText("Message"), timeoutMillis = 10_000)
         onNodeWithText("Message").performScrollTo().assertIsDisplayed()
         onNodeWithText("Save & close").assertIsDisplayed()
         onNodeWithText("Send").assertIsDisplayed()

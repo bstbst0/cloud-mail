@@ -117,4 +117,5 @@ internal class AndroidCipher(private val key: () -> SecretKey) {
 actual fun createPlatformServices(): PlatformServices = AndroidPlatform()
 actual fun platformColorScheme(dark: Boolean, dynamic: Boolean): androidx.compose.material3.ColorScheme? =
     if (!dynamic || Build.VERSION.SDK_INT < 31) null else if (dark) androidx.compose.material3.dynamicDarkColorScheme(AndroidRuntime.context) else androidx.compose.material3.dynamicLightColorScheme(AndroidRuntime.context)
+actual fun supportsDynamicColor(): Boolean = Build.VERSION.SDK_INT >= 31
 actual fun supportsHtmlRenderer(): Boolean = true

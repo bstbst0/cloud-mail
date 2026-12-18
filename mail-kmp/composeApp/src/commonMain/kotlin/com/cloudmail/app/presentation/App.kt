@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.*
@@ -120,8 +121,13 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize().then(keyboard).focusRequester(workspaceFocus).focusable()) {
+        val scale = (state.textScale * LocalDensity.current.fontScale).coerceIn(1f, 1.6f)
+        val navigationWidth = MailSpace.navigation * scale
         val expanded = maxWidth >= 1100.dp
         val split = maxWidth >= 720.dp
+        val listWidth = if (expanded) {
+            ((maxWidth - navigationWidth) * 0.32f).coerceIn(MailSpace.list, 540.dp)
+        } else 320.dp
         // An empty modal drawer has coincident open/closed anchors and can intercept input.
         val drawer = if (expanded) null else rememberDrawerState(DrawerValue.Closed)
         fun closeDrawer() {
@@ -129,7 +135,7 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
         }
         LaunchedEffect(showSearch, expanded) { if (!showSearch) workspaceFocus.requestFocus() }
         val navigation: @Composable () -> Unit = {
-            NavigationPanel(state, showDrafts, settings,
+            NavigationPanel(state, showDrafts, settings, Modifier.width(navigationWidth),
                 onFolder = {
                     resetSearch()
                     vm.setFolder(it)
@@ -186,7 +192,10 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                 if (!settings && state.accounts.isNotEmpty() && state.composer == null && state.selected == null && !expanded) ExtendedFloatingActionButton(onClick = { vm.compose() }, icon = { Icon(Icons.Default.Edit, null) }, text = { Text("Compose") })
             }) { padding ->
                 Row(Modifier.fillMaxSize().padding(padding)) {
-                    if (expanded) { Surface(Modifier.width(MailSpace.navigation).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) { navigation() }; VerticalDivider() }
+                    if (expanded) {
+                        Surface(Modifier.fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) { navigation() }
+                        VerticalDivider()
+                    }
                     Column(Modifier.weight(1f).fillMaxHeight()) {
                         if (state.offline) StatusBanner("Offline · Your saved mail is available. Changes will sync when connected.", false, vm::refresh)
                         state.error?.let { StatusBanner(it, true, { if (showSearch) search() else vm.refresh() }, vm::clearError) }
@@ -201,7 +210,7 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                             settings -> SettingsScreen(state, vm)
                             showDrafts -> DraftList(state, vm)
                             split -> Row(Modifier.weight(1f)) {
-                                Column(Modifier.width(if (expanded) MailSpace.list else 320.dp).fillMaxHeight()) {
+                                Column(Modifier.width(listWidth).fillMaxHeight()) {
                                     if (expanded) ListHeader(state, vm, onSearch = if (!showSearch) ::openSearch else null)
                                     MessageList(state, vm, ::confirmDelete)
                                 }
@@ -233,9 +242,12 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
 }
 
 @Composable
-private fun NavigationPanel(state: AppState, showDrafts: Boolean, showSettings: Boolean, onFolder: (String) -> Unit, onAccount: (Long?) -> Unit, onCompose: () -> Unit, onSettings: () -> Unit, onDrafts: () -> Unit) {
-    Column(Modifier.width(MailSpace.navigation).fillMaxHeight().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.padding(12.dp, 18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.Cloud, null, tint = MaterialTheme.colorScheme.primary); Text("Cloud Mail", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+private fun NavigationPanel(state: AppState, showDrafts: Boolean, showSettings: Boolean, modifier: Modifier, onFolder: (String) -> Unit, onAccount: (Long?) -> Unit, onCompose: () -> Unit, onSettings: () -> Unit, onDrafts: () -> Unit) {
+    Column(modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.padding(12.dp, 18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Cloud, null, tint = MaterialTheme.colorScheme.primary)
+            Text("Cloud Mail", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        }
         FilledTonalButton(onCompose, Modifier.fillMaxWidth().padding(bottom = 16.dp).heightIn(min = 48.dp), enabled = state.accounts.isNotEmpty()) { Icon(Icons.Default.Edit, null); Spacer(Modifier.width(10.dp)); Text("Compose") }
         listOf(Triple("inbox", "Inbox", Icons.Default.Inbox), Triple("sent", "Sent", Icons.AutoMirrored.Filled.Send), Triple("star", "Starred", Icons.Default.Star)).forEach { (folder, label, icon) ->
             NavigationDrawerItem(label = { Text(label) }, selected = state.folder == folder && !showDrafts && !showSettings, onClick = { onFolder(folder) }, icon = { Icon(icon, null) }, modifier = Modifier.heightIn(min = 48.dp))
@@ -247,7 +259,11 @@ private fun NavigationPanel(state: AppState, showDrafts: Boolean, showSettings: 
         TextButton(onClick = { onAccount(null) }, modifier = Modifier.fillMaxWidth()) { Text("All addresses", Modifier.weight(1f)); if (state.selectedAccountId == null) Icon(Icons.Default.Check, "Selected", Modifier.size(16.dp)) }
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             state.accounts.forEach { account ->
-                TextButton(onClick = { onAccount(account.id) }, modifier = Modifier.fillMaxWidth()) { Text(account.email, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall); if (state.selectedAccountId == account.id) Icon(Icons.Default.Check, "Selected", Modifier.size(16.dp)) }
+                TextButton(onClick = { onAccount(account.id) }, modifier = Modifier.fillMaxWidth()) {
+                    Text(account.email, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                        style = MaterialTheme.typography.bodySmall)
+                    if (state.selectedAccountId == account.id) Icon(Icons.Default.Check, "Selected", Modifier.size(16.dp))
+                }
             }
         }
         NavigationDrawerItem(label = { Text("Settings") }, selected = showSettings, onClick = onSettings, icon = { Icon(Icons.Default.Settings, null) })

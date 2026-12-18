@@ -28,3 +28,4 @@ expect fun createPlatformServices(): PlatformServices
 expect fun platformColorScheme(dark: Boolean, dynamic: Boolean): androidx.compose.material3.ColorScheme?
 
 expect fun supportsHtmlRenderer(): Boolean
+expect fun supportsDynamicColor(): Boolean

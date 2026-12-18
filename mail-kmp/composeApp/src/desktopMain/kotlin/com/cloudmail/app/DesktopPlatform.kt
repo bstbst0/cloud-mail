@@ -114,6 +114,7 @@ actual fun createPlatformServices(): PlatformServices = DesktopPlatform()
 actual fun platformColorScheme(dark: Boolean, dynamic: Boolean): androidx.compose.material3.ColorScheme? = null
 
 actual fun supportsHtmlRenderer(): Boolean = false
+actual fun supportsDynamicColor(): Boolean = false
 
 /** Stream instead of trusting a size sampled before opening a user-selected file. */
 internal fun readDesktopAttachment(file: File): ByteArray {
