@@ -377,6 +377,69 @@ class ViewModelTest {
         driver.close()
     }
 
+    @Test fun missingSendRequiresExplicitRecoveryAndSurvivesReopening() = runTest {
+        val sent = mutableListOf<SendRequest>()
+        var releaseStatus = "pending"
+        val client = HttpClient(testEngine { request ->
+            val data = when (val path = request.url.encodedPath.substringAfterLast('/')) {
+                "login" -> MailJson.encodeToString(Session("raw", 1, "me@example.com", Long.MAX_VALUE))
+                "sync" -> MailJson.encodeToString(SyncPage(emptyList(), listOf(Account(1, "me@example.com")), "cursor", false))
+                "send" -> {
+                    sent += MailJson.decodeFromString<SendRequest>((request.body as io.ktor.http.content.TextContent).text)
+                    return@testEngine respond("", HttpStatusCode.ServiceUnavailable)
+                }
+                "release" -> {
+                    val body = MailJson.decodeFromString<Map<String, String>>((request.body as io.ktor.http.content.TextContent).text)
+                    assertEquals(mapOf("operationId" to sent.first().operationId), body)
+                    MailJson.encodeToString(SendResult(sent.first().operationId, releaseStatus))
+                }
+                else -> {
+                    assertEquals(sent.first().operationId, path)
+                    return@testEngine respond("", HttpStatusCode.NotFound)
+                }
+            }
+            respond("""{"code":200,"data":$data}""")
+        })
+        val vm = newViewModel(TestPlatform(client))
+        try {
+            vm.login("https://cloud.test", "me@example.com", "fixture")
+            vm.compose()
+            val draft = assertNotNull(vm.state.value.composer).copy(to = "a@example.com", text = "Only once")
+            vm.updateDraft(draft)
+            vm.send()
+            vm.retryMissingSend()
+            vm.releaseMissingSend()
+            assertEquals(1, sent.size)
+            vm.checkSendStatus()
+            assertEquals("missing", vm.state.value.composer?.sendStatus)
+            vm.discardDraft()
+            vm.updateDraft(draft.copy(text = "different content"))
+            assertEquals("Only once", vm.state.value.composer?.text)
+            vm.closeComposer()
+            vm.openDraft(vm.state.value.drafts.single())
+            assertEquals(sent.single().operationId, vm.state.value.composer?.operationId)
+            vm.retryMissingSend()
+            assertEquals(2, sent.size)
+            assertEquals(sent.first(), sent.last())
+            assertEquals("uncertain", vm.state.value.composer?.sendStatus)
+            vm.checkSendStatus()
+            vm.releaseMissingSend()
+            assertEquals("pending", vm.state.value.composer?.sendStatus)
+            assertEquals(sent.first().operationId, vm.state.value.composer?.operationId)
+            releaseStatus = "failed"
+            vm.checkSendStatus()
+            vm.releaseMissingSend()
+            assertNull(vm.state.value.composer?.operationId)
+            vm.updateDraft(draft.copy(text = "corrected"))
+            assertEquals("corrected", vm.state.value.composer?.text)
+            vm.discardDraft()
+            assertTrue(vm.state.value.drafts.isEmpty())
+            assertEquals(2, sent.size)
+        } finally {
+            vm.dispose()
+        }
+    }
+
     @Test fun uncertainSendStaysLockedAndQueriesStatusRatherThanResending() = runTest {
         var posts=0; var gets=0
         val client=HttpClient(testEngine { request ->

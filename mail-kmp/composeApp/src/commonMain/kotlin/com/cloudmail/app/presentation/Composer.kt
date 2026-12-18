@@ -33,8 +33,8 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
     val editable = !state.sending && draft.operationId == null
     val contacts = if (editable && !fromMenu && !discard) rememberRecipientContacts(state, draft.accountId) else emptyList()
     val pendingFiles = draft.pendingForwardAttachments.isNotEmpty()
-    val canSend = !state.sending && !state.offline && !pendingFiles && !state.preparingAttachments &&
-        (draft.operationId != null || (draft.to.isNotBlank() && draft.accountId > 0))
+    val canSend = !state.sending && !pendingFiles && !state.preparingAttachments &&
+        (draft.operationId != null || (!state.offline && draft.to.isNotBlank() && draft.accountId > 0))
     DisposableEffect(Unit) { onDispose { onEditing(false) } }
     fun saveRich(next: RichText) { rich = next; vm.updateDraft(draft.copy(text = next.text, html = next.html())) }
     Dialog(onDismissRequest = { if (!state.sending) vm.closeComposer() }, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = !state.sending, dismissOnClickOutside = !state.sending)) {
@@ -78,6 +78,9 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                 if (state.sending || state.preparingAttachments) LinearProgressIndicator(Modifier.fillMaxWidth())
                 HorizontalDivider()
                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (draft.operationId != null || draft.sendStatus == "failed") {
+                        DeliveryStatus(draft, state, vm)
+                    }
                     Box {
                         OutlinedButton(
                             onClick = { fromMenu = true },
@@ -90,7 +93,7 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                                 Spacer(Modifier.width(8.dp))
                             }
                             Text("From: ${state.accounts.firstOrNull { it.id == draft.accountId }?.email ?: "Choose an address"}", Modifier.weight(1f))
-                            if (!draft.fixedSender) Icon(Icons.Default.ExpandMore, null)
+                            if (editable && !draft.fixedSender) Icon(Icons.Default.ExpandMore, null)
                         }
                         DropdownMenu(expanded = fromMenu, onDismissRequest = { fromMenu = false }) {
                             state.accounts.forEach { account -> DropdownMenuItem(text = { Text(account.email) }, onClick = { vm.updateDraft(draft.copy(accountId = account.id)); fromMenu = false }) }
@@ -133,9 +136,9 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                         modifier = Modifier.fillMaxWidth().onFocusChanged { onEditing(it.isFocused) },
                         label = { Text("Subject") },
                         singleLine = true,
-                        enabled = editable
+                        readOnly = !editable
                     )
-                    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium) {
+                    if (editable) Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                             listOf(Triple("b", "Bold selected text", Icons.Default.FormatBold), Triple("i", "Italic selected text", Icons.Default.FormatItalic), Triple("u", "Underline selected text", Icons.Default.FormatUnderlined)).forEach { (tag, label, icon) ->
                                 IconButton(onClick = { saveRich(rich.toggle(editor.selection.min, editor.selection.max, tag)) }, enabled = editable && !editor.selection.collapsed) { Icon(icon, label) }
@@ -144,24 +147,62 @@ internal fun Composer(draft: Draft, state: AppState, vm: MailViewModel, onEditin
                             IconButton(onClick = vm::addAttachment, enabled = editable && !pendingFiles) { Icon(Icons.Default.AttachFile, "Add attachments") }
                         }
                     }
-                    OutlinedTextField(editor.copy(annotatedString = rich.annotated()), { next -> editor = next; if (next.text != rich.text) saveRich(rich.edit(next.text)) }, Modifier.fillMaxWidth().heightIn(min = 220.dp).onFocusChanged { onEditing(it.isFocused) }, label = { Text("Message") }, enabled = editable, supportingText = { Text("Select text to apply bold, italic or underline.") })
+                    OutlinedTextField(
+                        editor.copy(annotatedString = rich.annotated()),
+                        { next ->
+                            editor = next
+                            if (next.text != rich.text) saveRich(rich.edit(next.text))
+                        },
+                        Modifier.fillMaxWidth().heightIn(min = 220.dp).onFocusChanged { onEditing(it.isFocused) },
+                        label = { Text("Message") },
+                        readOnly = !editable,
+                        supportingText = if (editable) { { Text("Select text to apply bold, italic or underline.") } } else null
+                    )
                     draft.attachments.forEachIndexed { index, attachment ->
                         OutlinedCard(Modifier.fillMaxWidth()) { Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Default.AttachFile, null, Modifier.size(20.dp)); Column(Modifier.weight(1f).padding(10.dp)) { Text(attachment.name, style = MaterialTheme.typography.bodyMedium); Text(formatSize(attachment.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }; IconButton(onClick = { vm.removeAttachmentAt(index) }, enabled = editable) { Icon(Icons.Default.Close, "Remove ${attachment.name}") }
                         } }
                     }
-                    state.sendStatus?.let { Text(it, color = if (it.contains("success", ignoreCase = true)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error) }
-                    state.error?.takeUnless { pendingFiles }?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                    if (state.offline) Text("You're offline. This draft is saved; send it when your connection returns.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-                    if (draft.sendStatus == "uncertain") Text("Delivery is being checked. Sending is disabled to avoid duplicate mail.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                    if (draft.operationId == null) {
+                        state.error?.takeUnless { pendingFiles }?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                        if (state.offline) Text("You're offline. Your draft is saved on this device.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
                 HorizontalDivider()
                 FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = { discard = true }, enabled = editable) { Text("Discard draft", color = MaterialTheme.colorScheme.error) }
+                    TextButton(onClick = { discard = true }, enabled = editable,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                    ) { Text("Discard draft") }
                     TextButton(onClick = vm::closeComposer, enabled = !state.sending) { Text("Save & close") }
                 }
             }
         }
     }
     if (discard) AlertDialog(onDismissRequest = { discard = false }, title = { Text("Discard this draft?") }, text = { Text("The saved message and its attachments will be removed from this device.") }, confirmButton = { TextButton(onClick = { discard = false; vm.discardDraft() }) { Text("Discard", color = MaterialTheme.colorScheme.error) } }, dismissButton = { TextButton(onClick = { discard = false }) { Text("Keep editing") } })
+}
+
+@Composable
+private fun DeliveryStatus(draft: Draft, state: AppState, vm: MailViewModel) {
+    if (state.sending) return
+    val missing = draft.sendStatus == "missing"
+    val message = when (draft.sendStatus) {
+        "missing" -> "The server has no record of this send. Retry the same message or stop the original request to edit your draft."
+        "failed" -> "Message unsent. You can edit or discard this draft."
+        "pending" -> "Delivery is pending. Check again in a moment."
+        else -> "Delivery is unconfirmed. Check delivery before sending another copy."
+    }
+    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(message, style = MaterialTheme.typography.bodyMedium)
+            if (draft.operationId != null) state.error?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            if (missing) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = vm::retryMissingSend) { Text("Retry send") }
+                    TextButton(onClick = vm::releaseMissingSend) { Text("Return to editing") }
+                }
+            }
+        }
+    }
 }

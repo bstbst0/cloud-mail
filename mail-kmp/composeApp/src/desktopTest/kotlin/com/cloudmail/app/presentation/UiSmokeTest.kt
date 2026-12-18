@@ -189,6 +189,30 @@ class UiSmokeTest {
         onNodeWithText("Prefer HTML mail").assertIsDisplayed()
     }
 
+    @Test fun checkDeliveryCanSafelyReturnAnUnrecordedSendToEditing() = runDesktopComposeUiTest(width = 420, height = 780) {
+        val vm = MailViewModel(UiPlatform())
+        setContent { Box(Modifier.requiredSize(420.dp, 780.dp)) { TestApp(vm) } }
+        vm.login("https://fixture.example", "reader@example.com", "test-only-password")
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.session != null && !vm.state.value.loading }
+        vm.compose()
+        onNodeWithText("To").performTextInput("recipient@example.invalid")
+        onNodeWithText("Subject").performTextInput("Saved text")
+        onNodeWithText("Send").performClick()
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.composer?.sendStatus == "uncertain" }
+        onNodeWithText("Check delivery").assertIsEnabled().performClick()
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.composer?.sendStatus == "missing" }
+        onNodeWithText("Retry send").assertIsEnabled()
+        onNodeWithText("Discard draft").assertIsNotEnabled()
+        onNodeWithText("Return to editing").assertIsDisplayed()
+        screenshot("delivery-recovery-compact")
+        onNodeWithText("Return to editing").performClick()
+        waitUntil(timeoutMillis = 10_000) { vm.state.value.composer?.sendStatus == "failed" }
+        onNodeWithText("Send").assertIsEnabled()
+        onNodeWithText("Discard draft").assertIsEnabled()
+        onNodeWithText("Saved text").performTextReplacement("Revised")
+        onNodeWithText("Revised").assertExists()
+    }
+
     @Test fun failedForwardKeepsSendLockedUntilFilesAreExplicitlyOmitted() = runDesktopComposeUiTest(width = 420, height = 780) {
         val vm = MailViewModel(UiPlatform())
         setContent { Box(Modifier.requiredSize(420.dp, 780.dp)) { TestApp(vm) } }
@@ -370,6 +394,12 @@ private class UiPlatform(private val loginFailure: Boolean = false) : PlatformSe
             request.url.encodedPath.endsWith("/sync") -> MailJson.encodeToString(SyncPage(listOf(message.copy(read = remoteRead)), listOf(account), "fixture-cursor", false))
             request.url.encodedPath.endsWith("/messages/1") -> MailJson.encodeToString(message.copy(read = remoteRead))
             request.url.encodedPath.endsWith("/messages") -> MailJson.encodeToString(MessagePage(listOf(message.copy(read = remoteRead))))
+            request.url.encodedPath.endsWith("/send") -> throw java.io.IOException("Simulated interrupted send")
+            request.url.encodedPath.endsWith("/send/release") -> {
+                val body = MailJson.decodeFromString<Map<String, String>>((request.body as io.ktor.http.content.TextContent).text)
+                MailJson.encodeToString(SendResult(body.getValue("operationId"), "failed"))
+            }
+            request.url.encodedPath.contains("/send/") -> return@MockEngine respond("", HttpStatusCode.NotFound)
             request.url.encodedPath.endsWith("/actions") -> { remoteRead = true; MailJson.encodeToString(ActionResult("fixture-operation", message.copy(read = remoteRead))) }
             else -> "{}"
         }

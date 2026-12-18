@@ -109,6 +109,7 @@ describe('Native API authentication and resource boundaries', () => {
   await env.db.prepare('DELETE FROM role_perm WHERE perm_id IN (2,3)').run();
   expect((await request('/app/v1/actions',tokens[1],'POST',action('delete',true))).code).toBe(403);
   expect((await request('/app/v1/send',tokens[1],'POST',send())).code).toBe(403);
+  expect((await request('/app/v1/send/release',tokens[1],'POST',{operationId:'fixture-release'})).code).toBe(403);
  });
  it('bounds repeated login attempts and rejects invalid search dates and filters',async () => {
   const responses=[];
@@ -239,6 +240,52 @@ describe('D1 transactional sync and offline action reconciliation', () => {
 });
 
 describe('Durable send operations with an isolated Resend test double', () => {
+ it('releases only a missing send and rejects later delivery under the retired ID',async () => {
+  const operationId='fixture-release';
+  const release=()=>request('/app/v1/send/release',tokens[1],'POST',{operationId});
+  expect((await request('/app/v1/send/release',tokens[1],'POST',{operationId:'bad'})).code).toBe(400);
+  expect((await request('/app/v1/send/'+operationId,tokens[1])).code).toBe(404);
+  for(const response of await Promise.all([release(),release()])) {
+   expect(response.data).toEqual({operationId,status:'failed',messageId:null});
+  }
+  expect((await request('/app/v1/send/'+operationId,tokens[2])).code).toBe(404);
+  const late={...send(operationId),to:['user2@example.com'],cc:[],bcc:[]};
+  expect((await request('/app/v1/send',tokens[1],'POST',late)).code).toBe(409);
+  expect((await env.db.prepare('SELECT COUNT(*) n FROM email WHERE subject=?').bind(late.subject).first()).n).toBe(0);
+ });
+
+ it('allows exactly one outcome when delivery and release race for the same operation', async () => {
+  const operationId = 'fixture-race-release';
+  const payload = {...send(operationId), to: ['user2@example.com'], cc: [], bcc: []};
+  const [delivery, release] = await Promise.all([
+   request('/app/v1/send', tokens[1], 'POST', payload),
+   request('/app/v1/send/release', tokens[1], 'POST', {operationId})
+  ]);
+  const status = await request('/app/v1/send/' + operationId, tokens[1]);
+  const copies = await env.db.prepare('SELECT COUNT(*) n FROM email WHERE user_id=2 AND subject=?').bind(payload.subject).first();
+  expect(release.code).toBe(200);
+  if (release.data.status === 'failed') {
+   expect(delivery.code).toBe(409);
+   expect(status.data.status).toBe('failed');
+   expect(copies.n).toBe(0);
+  } else {
+   expect(['pending', 'sent']).toContain(release.data.status);
+   expect(delivery.data.status).toBe('sent');
+   expect(status.data).toEqual(delivery.data);
+   expect(copies.n).toBe(1);
+  }
+ });
+
+ it('reports any real operation that beat release without overwriting its status',async () => {
+  for(const status of ['pending','uncertain','sent']) {
+   const operationId='fixture-claimed-'+status;
+   await env.db.prepare('INSERT INTO app_send_operation(user_id,operation_id,fingerprint,status,message_id,created_at) VALUES (1,?,?,?,?,?)')
+    .bind(operationId,'fingerprint',status,status==='sent'?11:null,Math.floor(Date.now()/1000)).run();
+   const response=await request('/app/v1/send/release',tokens[1],'POST',{operationId});
+   expect(response.data).toEqual({operationId,status,messageId:status==='sent'?11:null});
+  }
+ });
+
  it('sends authorized private inline bytes and uses actual size instead of stale metadata',async () => {
   const key='attachments/inline.png';
   await env.db.prepare("INSERT INTO attachments(att_id,user_id,email_id,account_id,key,filename,mime_type,size,type,content_id) VALUES (3,1,11,1,?,'inline.png','image/png',1,1,'<fixture-image>')").bind(key).run();

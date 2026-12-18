@@ -18,8 +18,10 @@ const publicRoute = (method, path) =>
  (method === 'GET' && /^\/telegram\/getEmail\/[^/]+$/.test(path));
 
 const draftsPath = '/app/v1/drafts';
+const releaseSendPath = '/app/v1/send/release';
 const requirePerms = [
 	draftsPath,
+	releaseSendPath,
 	'/email/send',
 	'/email/delete',
 	'/account/list',
@@ -61,7 +63,7 @@ const requirePerms = [
 
 const premKey = {
 	'email:delete': ['/email/delete'],
-	'email:send': ['/email/send', draftsPath],
+	'email:send': ['/email/send', draftsPath, releaseSendPath],
 	'account:add': ['/account/add'],
 	'account:query': ['/account/list', draftsPath],
 	'account:delete': ['/account/delete'],

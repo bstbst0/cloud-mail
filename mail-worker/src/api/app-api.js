@@ -17,6 +17,10 @@ app.get('/app/v1/messages',async c=>c.json(result.ok(await appService.messages(c
 app.get('/app/v1/messages/:id',async c=>c.json(result.ok(await appService.message(c,uid(c),c.req.param('id')))));
 app.post('/app/v1/actions',async c=>c.json(result.ok(await appService.action(c,uid(c),await c.req.json()))));
 app.post('/app/v1/send',async c=>c.json(result.ok(await appService.send(c,uid(c),await c.req.json()))));
+app.post('/app/v1/send/release',async c=>{
+ const body = await c.req.json();
+ return c.json(result.ok(await appService.releaseSend(c,uid(c),body?.operationId)));
+});
 app.get('/app/v1/send/:operationId',async c=>c.json(result.ok(await appService.sendStatus(c,uid(c),c.req.param('operationId')))));
 app.get('/app/v1/attachments/:id',async c=>appService.attachment(c,uid(c),c.req.param('id')));
 app.get('/app/v1/sessions',async c=>{

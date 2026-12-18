@@ -58,6 +58,9 @@ class ApiClient(val client: HttpClient, private val server: String, private val 
     suspend fun action(action: PendingAction) = request<ActionResult>(HttpMethod.Post, "actions", MailJson.encodeToString(action))
     suspend fun send(request: SendRequest) = request<SendResult>(HttpMethod.Post, "send", MailJson.encodeToString(request))
     suspend fun sendStatus(id: String) = request<SendResult>(HttpMethod.Get, "send/${id.encodeURLPathPart()}")
+    suspend fun releaseSend(id: String) = request<SendResult>(
+        HttpMethod.Post, "send/release", MailJson.encodeToString(mapOf("operationId" to id))
+    )
     suspend fun searchPage(filters: MailSearch, cursor: String? = null): MessagePage {
         val parameters = parameters {
             append("q", filters.phrase)
