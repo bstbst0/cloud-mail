@@ -23,4 +23,6 @@ import '../api/passkey-api'
 import '../api/telegram-api'
 export default app;
 
+// Draft routes enforce smaller body limits before the general native API middleware.
+import '../api/draft-api';
 import '../api/app-api';
