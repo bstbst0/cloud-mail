@@ -48,7 +48,7 @@ watch(() => draftStore.setDraft, async () => {
   delete draft.draftId
   delete draft.attachments
 
-  if (!draft.content && !draft.subject && !(draft.receiveEmail.length > 0)) {
+  if (!draft.content && !draft.subject && !draft.receiveEmail.length && !attachments?.length) {
     await db.value.draft.delete(draftId);
     await db.value.att.delete(draftId);
     draftStore.refreshList++
@@ -84,7 +84,7 @@ async function deleteDraft(draftIds) {
 
 async function jumpContent(email) {
   const att = await db.value.att.get(email.draftId)
-  email.attachments = att.attachments
+  email.attachments = att?.attachments || []
   uiStore.writerRef.openDraft(email);
 }
 
