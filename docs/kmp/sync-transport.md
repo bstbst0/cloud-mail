@@ -1,10 +1,10 @@
 # Opt-in batched native sync transport
 
-Status: Worker side implemented on `devin/cloud19-sync-transport`. The KMP client is unchanged and still uses the legacy transport until it opts in.
+The KMP client requests batching on initial and incremental sync. Older clients continue to receive regular pages.
 
 ## Problem
 
-Android requests `GET /api/app/v1/sync?limit=5`. A 10,000-message initial sync takes 2,001 requests. The Worker allows 120 sync requests per user per 60-second window, so rate limiting alone keeps that sync above 16 minutes.
+With `GET /api/app/v1/sync?limit=5`, the 10,002-message fixture takes 2,001 requests. The Worker allows 120 sync requests per user per 60-second window, so the legacy client crosses 16 rate-limit windows.
 
 ## Opt-in parameters
 
@@ -23,15 +23,15 @@ Client wiring: send `limit=5&batch=90` on every sync request, including the firs
 
 - **Legacy default.** Requests without `batch` use the original query, page size and cursor payload.
 - **Warm-up.** A reset (no cursor, an invalid or foreign cursor, or a rotated epoch) returns two native `limit` pages before batching, so the UI can show mail early. The signed cursor carries `warmup` only while warm-up pages remain. Incremental cycles batch immediately.
-- **Metadata sizing.** A batched request first reads only `seq`, `message_id` and an integer size estimate for up to `batch + 1` events. The estimate is `octet_length` of subject, text, HTML, recipient lists, sender name and address, plus 512 bytes per attachment row. Message bodies are then read only for the selected IDs.
-- **Small messages only.** A batched page is the longest seq-ordered prefix of events in which every distinct message is <= 16 KiB and the total is <= 256 KiB.
+- **Metadata sizing.** A batched request first reads only `seq`, `message_id` and an integer size estimate for up to `batch + 1` events. The estimate sums stored UTF-8 lengths of the subject, text, HTML, recipient lists, sender name and address. Each attachment contributes the lengths of its filename, MIME type, object key and content ID plus 512 bytes of overhead. The Worker reads bodies only for the selected IDs.
+- **Small messages only.** The Worker shortens the sequence prefix twice, first using the metadata estimate and then using encoded JSON after inline HTML normalization. Both checks allow up to 16 KiB per distinct message and 256 KiB total. The second check includes the account list, message separators and a 5 KiB allowance for the signed cursor and envelope. The cursor advances only through the final prefix, including duplicate events.
 - **Large bodies.** If that prefix is shorter than `limit`, the Worker serves exactly the legacy page of `limit` events. A page that contains a large body therefore never holds more messages than the legacy transport. Large messages are always sent complete. Metadata-only messages are never sent.
 - **Ordering and resumption.** Every page is a prefix of the event log in `seq` order. The cursor keeps the existing `after` and fixed `until` watermark. Changes after the watermark appear in the next cycle. Replaying a stored cursor returns the same events. Legacy and batched requests can alternate within one cycle without gaps or duplicates.
 - **D1 limits.** 90 IDs keep the existing `IN (...)` message and attachment lookups below D1's 100 bound-parameter limit.
 - **Rate limit.** Each request still counts once against `sync:<userId>`, 120 per 60 seconds. Batching only reduces the number of requests.
 - **Search.** `/messages` search is unchanged.
 
-The budgets count stored UTF-8 bytes. JSON escaping and inline-image HTML normalization can make the response slightly larger.
+The size budgets apply to pages expanded beyond `limit`. A regular page can exceed 256 KiB.
 
 ## Verification
 
@@ -40,6 +40,7 @@ The budgets count stored UTF-8 bytes. JSON escaping and inline-image HTML normal
 - legacy page sizes and cursor payloads;
 - warm-up pages followed by batched pages with event order and DTOs identical to legacy;
 - mixed bodies from 400 B to 1.5 MB delivered completely, with batched pages within the size budgets;
+- multibyte filenames, long MIME values, inline image expansion and JSON escaping with repeated events;
 - resumption from stored cursors while messages are added, changed, starred and deleted;
 - switching between legacy and batched requests mid-cycle;
 - deduplicated events, transfer tombstones, reset handling, batch validation and rate-limit accounting.
@@ -52,7 +53,7 @@ Run all four scenarios together from `mail-worker/`.
 npx vitest run test/sync-transport.bench.spec.js --mode sync-bench
 ```
 
-The benchmark is skipped in the normal `npm test` run. Each scenario syncs the same synthetic isolated mailbox three times in each mode and checks that both modes yield identical DTO digests. Times are local `workerd` and D1 simulation medians on a Linux VM. They exclude network round trips and client parsing, encryption and storage.
+The benchmark is skipped in the normal `npm test` run. Each scenario syncs the same synthetic isolated mailbox three times in each mode and checks that both modes yield identical DTO digests. Times are local `workerd` and D1 simulation medians on a Linux VM. They exclude network round trips and client parsing, encryption and storage. The tables record the initial implementation before the encoded-size check. A repeat after the check measured 17,818 ms and 2,066 ms for 10,002 small messages, with the same request counts and maximum page sizes. Other builds were active during the repeat.
 
 The benchmark simulates rate-limit windows by clearing the fixture's rate table every 120 requests. **Projected lower bound** = (ceil(requests / 120) - 1) x 60 s + measured local processing. This is a projection, not a device measurement.
 

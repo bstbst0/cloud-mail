@@ -15,11 +15,33 @@ const limitOf = v => { if(v===undefined||v==='')return 10;const n=Number(v);if(!
 // Opt-in sync batches: metadata decides how many complete DTOs fit before any body is read.
 // 90 IDs keep the shared IN(...) lookups below D1's 100 bound-parameter limit.
 const SYNC_BATCH_MAX = 90, SYNC_WARMUP_PAGES = 2;
-const SYNC_SMALL_BYTES = 16 * 1024, SYNC_BATCH_BYTES = 256 * 1024, SYNC_ATTACHMENT_BYTES = 512;
+const SYNC_SMALL_BYTES = 16 * 1024, SYNC_BATCH_BYTES = 256 * 1024;
+// Allow a 4096-byte signed cursor and the surrounding response envelope.
+const SYNC_ENVELOPE_BYTES = 5 * 1024;
+const encoder = new TextEncoder();
+const jsonBytes = value => encoder.encode(JSON.stringify(value)).byteLength;
 const batchOf = v => { if(v===undefined||v==='')return 0;const n=Number(v);if(!Number.isSafeInteger(n)||n<1)throw new BizError('Invalid batch limit',400);return Math.min(SYNC_BATCH_MAX,n); };
 const syncFields = ['subject','text','content','recipient','cc','bcc','name','send_email'];
 const syncBytes = `CASE WHEN e.email_id IS NULL THEN 0 ELSE ${syncFields.map(f=>`COALESCE(octet_length(e.${f}),0)`).join('+')}
- +${SYNC_ATTACHMENT_BYTES}*(SELECT COUNT(*) FROM attachments x WHERE x.user_id=e.user_id AND x.email_id=e.email_id) END`;
+ +COALESCE((SELECT SUM(512 + COALESCE(octet_length(x.filename),0) + COALESCE(octet_length(x.mime_type),0)
+   + COALESCE(octet_length(x.key),0) + COALESCE(octet_length(x.content_id),0))
+   FROM attachments x WHERE x.user_id=e.user_id AND x.email_id=e.email_id),0) END`;
+
+// Limit a prefix of events, counting the latest representation of each ID only once.
+// A large message within the first regular page retains the legacy delivery path.
+function syncPrefix(events, limit, sizeOf, bytes = 0) {
+ if (bytes >= SYNC_BATCH_BYTES) return events.slice(0, limit);
+ const seen = new Set();
+ for (let i = 0; i < events.length; i++) {
+  const event = events[i];
+  if (!event.message_id || seen.has(event.message_id)) continue;
+  const size = sizeOf(event);
+  if (size > SYNC_SMALL_BYTES || bytes + size > SYNC_BATCH_BYTES) return events.slice(0, Math.max(limit, i));
+  seen.add(event.message_id);
+  bytes += size;
+ }
+ return events;
+}
 const operation = v => { if (typeof v !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(v)) throw new BizError('Invalid operation ID', 400); return v; };
 const listJson = value => { try { return JSON.parse(value || '[]').map(v => typeof v === 'string' ? v : v.address).filter(Boolean); } catch { return []; } };
 const select = `SELECT e.*, EXISTS(SELECT 1 FROM star s WHERE s.email_id=e.email_id AND s.user_id=e.user_id) AS starred,
@@ -115,26 +137,28 @@ const appService = {
    hasMore = results.length>limit; events=results.slice(0,limit);
   } else {
    const {results} = await c.env.db.prepare(`SELECT l.seq,l.message_id,${syncBytes} AS bytes FROM app_change_log l LEFT JOIN email e ON e.email_id=l.message_id AND e.user_id=l.user_id WHERE l.user_id=? AND l.seq>? AND l.seq<=? ORDER BY l.seq LIMIT ?`).bind(userId,after,until,batch+1).all();
-   // Keep a seq-ordered prefix of small messages within the byte budget.
-   // Otherwise serve exactly the legacy page, so large bodies are never worse than default.
-   const seen = new Set();
-   let take = 0, bytes = 0;
-   for (const event of results.slice(0,batch)) {
-    if (!seen.has(event.message_id)) {
-     if (event.bytes > SYNC_SMALL_BYTES || bytes + event.bytes > SYNC_BATCH_BYTES) break;
-     seen.add(event.message_id); bytes += event.bytes;
-    }
-    take++;
-   }
-   if (take < limit) take = Math.min(limit, results.length);
-   hasMore = results.length>take; events=results.slice(0,take);
+   events = syncPrefix(results.slice(0,batch), limit, event => event.bytes);
+   hasMore = results.length > events.length;
   }
   const ids=[...new Set(events.map(e=>e.message_id).filter(Boolean))];
   const rows=ids.length ? (await c.env.db.prepare(`${select} WHERE e.user_id=? AND e.email_id IN (${ids.map(()=>'?').join(',')})`).bind(userId,...ids).all()).results : [];
-  const mapped=await messageDtos(c,rows,userId);
-  const messages=ids.map(id=>mapped.find(m=>m.id===id)||tombstone(id));
+  const mapped = new Map((await messageDtos(c,rows,userId)).map(message => [message.id, message]));
+  const accounts = await this.accounts(c,userId);
+  if (events.length > limit) {
+   // JSON escapes and inline HTML normalization can expand the stored data.
+   // Trim by sequence before signing the cursor, including repeated IDs.
+   const prefix = syncPrefix(events, limit,
+    event => jsonBytes(mapped.get(event.message_id) || tombstone(event.message_id)) + 1,
+    SYNC_ENVELOPE_BYTES + jsonBytes(accounts));
+   if (prefix.length < events.length) {
+    events = prefix;
+    hasMore = true;
+   }
+  }
+  const included = new Set(events.map(event => event.message_id).filter(Boolean));
+  const messages = Array.from(included, id => mapped.get(id) || tombstone(id));
   const nextAfter = hasMore ? events.at(-1).seq : until;
-  return {messages,accounts:await this.accounts(c,userId),cursor:await cursor(c,{v:1,epoch:meta.epoch,userId,after:nextAfter,until:hasMore?until:null,...(batch>limit&&hasMore&&warmup>1?{warmup:warmup-1}:{})}),hasMore,reset:!valid};
+  return {messages,accounts,cursor:await cursor(c,{v:1,epoch:meta.epoch,userId,after:nextAfter,until:hasMore?until:null,...(batch>limit&&hasMore&&warmup>1?{warmup:warmup-1}:{})}),hasMore,reset:!valid};
  },
  async message(c,userId,id,includeDeleted=false) {
   const row = await c.env.db.prepare(`${select} WHERE e.email_id=? AND e.user_id=?`).bind(numberId(id),userId).first();

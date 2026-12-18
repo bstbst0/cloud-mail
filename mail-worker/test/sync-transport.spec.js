@@ -65,6 +65,50 @@ describe('Opt-in batched native sync transport', () => {
   expect(batched.pages.length).toBeLessThan(legacy.pages.length);
  });
 
+ it('counts long UTF-8 attachment names and MIME types before growing a page', async () => {
+  await addMail(100, 28, () => 1024);
+  const insert = env.db.prepare('INSERT INTO attachments(user_id,email_id,account_id,key,filename,mime_type,size) VALUES(1,?,1,?,?,?,1)');
+  for (let id = 108; id < 128; id++) {
+   await env.db.batch(Array.from({length: 4}, (_, n) =>
+    insert.bind(id, `attachments/${id}-${n}`, '信'.repeat(3000), 'type/' + 'x'.repeat(1000))));
+  }
+  const legacy = await syncCycle(tokens[1], 'limit=5');
+  const batched = await syncCycle(tokens[1], BATCH);
+  expect(batched.pages.map(p => p.ids)).toEqual(legacy.pages.map(p => p.ids));
+  expect(batched.pages.every(page => page.bytes <= 256 * 1024)).toBe(true);
+  expect(Object.fromEntries(batched.cache)).toEqual(Object.fromEntries(legacy.cache));
+ });
+
+ it('includes inline metadata and the normalized HTML when limiting pages', async () => {
+  const {cursor} = await syncCycle(tokens[1], BATCH);
+  await addMail(100, 12, () => 256);
+  await env.db.prepare('UPDATE email SET content=? WHERE email_id>=100')
+   .bind('<img src="cid:x">'.repeat(650)).run();
+  for (let id = 100; id < 112; id++) {
+   await env.db.prepare(`INSERT INTO attachments(user_id,email_id,account_id,key,filename,mime_type,type,content_id)
+    VALUES(1,?,1,?,'photo.png','image/png',1,'<x>')`).bind(id, `inline/${id}`).run();
+  }
+  const batched = await syncCycle(tokens[1], BATCH, {cursor});
+  const legacy = await syncCycle(tokens[1], 'limit=5', {cursor});
+  expect(batched.pages.map(p => p.ids)).toEqual(legacy.pages.map(p => p.ids));
+  expect(batched.cache.get(100).html).toContain(batched.cache.get(100).inlineAttachments[0].reference);
+  expect(Object.fromEntries(batched.cache)).toEqual(Object.fromEntries(legacy.cache));
+ });
+
+ it('trims escaped JSON by event sequence and resumes without losing repeated changes', async () => {
+  const {cursor} = await syncCycle(tokens[1], BATCH);
+  await addMail(100, 80, () => 512);
+  // Control characters occupy one byte in SQLite but six in encoded JSON.
+  await env.db.prepare('UPDATE email SET text=? WHERE email_id>=100').bind('\u0001'.repeat(2000)).run();
+  await env.db.prepare('UPDATE email SET unread=1 WHERE email_id BETWEEN 120 AND 138').run();
+  const legacy = await syncCycle(tokens[1], 'limit=5', {cursor});
+  const batched = await syncCycle(tokens[1], BATCH, {cursor});
+  expect(batched.pages.some(page => page.ids.length > 5)).toBe(true);
+  for (const page of batched.pages) expect(page.bytes).toBeLessThanOrEqual(256 * 1024);
+  expect(Object.fromEntries(batched.cache)).toEqual(Object.fromEntries(legacy.cache));
+  expect((await payload(batched.cursor)).after).toEqual((await payload(legacy.cursor)).after);
+ });
+
  it('resumes from any stored cursor with fixed watermarks while mail changes underneath', async () => {
   await addMail(100, 200);
   const first = await syncCycle(tokens[1], BATCH, {beforeRequest: async n => { if (n === 3) throw new Error('interrupted'); }}).catch(e => e);
