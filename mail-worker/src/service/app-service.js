@@ -47,7 +47,7 @@ const listJson = value => { try { return JSON.parse(value || '[]').map(v => type
 const select = `SELECT e.*, EXISTS(SELECT 1 FROM star s WHERE s.email_id=e.email_id AND s.user_id=e.user_id) AS starred,
  CASE WHEN a.account_id IS NULL OR a.is_del!=0 OR a.user_id!=e.user_id THEN 1 ELSE 0 END AS account_deleted
  FROM email e LEFT JOIN account a ON a.account_id=e.account_id`;
-export const tombstone = id => ({ id, accountId:0, fromAddress:'', fromName:'', subject:'', text:'', html:'', to:[], cc:[], bcc:[], receivedAt:'1970-01-01T00:00:00Z', folder:'inbox', read:false, starred:false, deleted:true, status:0, attachments:[], inlineAttachments:[] });
+export const tombstone = id => ({ id, accountId:0, fromAddress:'', fromName:'', subject:'', text:'', html:'', to:[], cc:[], bcc:[], receivedAt:'1970-01-01T00:00:00Z', folder:'inbox', read:false, starred:false, important:false, deleted:true, status:0, attachments:[], inlineAttachments:[] });
 export async function fingerprint(value) {
  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value)));
  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2,'0')).join('');
@@ -66,6 +66,17 @@ async function rate(c, bucket, max, seconds) {
  // Opportunistic bounded cleanup. Contains no credentials or message content.
  await c.env.db.prepare('DELETE FROM app_rate_limit WHERE bucket IN (SELECT bucket FROM app_rate_limit WHERE expires_at<? LIMIT 100)').bind(now()).run();
 }
+// The additive 0003 migration is detected per request so a Worker deployed
+// before its migration never fails the core mail paths; organization actions
+// and filters report a clear error instead.
+async function organizationReady(c) {
+ const cached = c.get('organizationReady');
+ if (cached !== undefined) return cached;
+ const row = await c.env.db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='app_mail_organization'").first();
+ c.set('organizationReady', !!row);
+ return !!row;
+}
+const orgSelect='SELECT email_id,folder,important FROM app_mail_organization WHERE user_id=?';
 const attachmentDto=a=>({id:a.att_id,name:a.filename||'attachment',mimeType:a.mime_type||'application/octet-stream',size:a.size||0});
 function normalizeInlineHtml(c,html,attachments) {
  const inline=attachments.filter(a=>a.type===1||a.content_id);
@@ -79,18 +90,23 @@ function normalizeInlineHtml(c,html,attachments) {
  }
  return document.toString();
 }
-async function dto(c,row,userId,attachments) {
+async function dto(c,row,userId,attachments,org) {
  if (!row || row.is_del || row.account_deleted || row.user_id !== userId || row.status===6) return tombstone(row?.email_id || 0);
  const results = attachments || (await c.env.db.prepare('SELECT att_id,filename,mime_type,size,key,type,content_id FROM attachments WHERE email_id=? AND user_id=? ORDER BY att_id').bind(row.email_id,userId).all()).results;
  const rawDate=typeof row.create_time==='string' ? row.create_time : '';
  const date=new Date(/[zZ]|[+-]\d\d:\d\d$/.test(rawDate)?rawDate:rawDate.replace(' ','T')+'Z');
  const receivedAt=Number.isFinite(date.getTime())?date.toISOString():'1970-01-01T00:00:00Z';
- return {id:row.email_id,accountId:row.account_id,fromAddress:row.send_email||'',fromName:row.name||'',subject:row.subject||'',text:row.text||'',html:normalizeInlineHtml(c,row.content||'',results),to:listJson(row.recipient),cc:listJson(row.cc),bcc:row.type===1?listJson(row.bcc):[],receivedAt,folder:row.type===1?'sent':'inbox',read:row.unread===1,starred:!!row.starred,deleted:false,status:row.status,attachments:results.filter(a=>a.type===0&&!a.content_id).map(attachmentDto),inlineAttachments:results.filter(a=>a.type===1||a.content_id).map(a=>({...attachmentDto(a),reference:`cid:cloud-mail-${a.att_id}`}))};
+ return {id:row.email_id,accountId:row.account_id,fromAddress:row.send_email||'',fromName:row.name||'',subject:row.subject||'',text:row.text||'',html:normalizeInlineHtml(c,row.content||'',results),to:listJson(row.recipient),cc:listJson(row.cc),bcc:row.type===1?listJson(row.bcc):[],receivedAt,folder:row.type===1?'sent':(org?.folder||'inbox'),read:row.unread===1,starred:!!row.starred,important:!!org?.important,deleted:false,status:row.status,attachments:results.filter(a=>a.type===0&&!a.content_id).map(attachmentDto),inlineAttachments:results.filter(a=>a.type===1||a.content_id).map(a=>({...attachmentDto(a),reference:`cid:cloud-mail-${a.att_id}`}))};
 }
 async function messageDtos(c,rows,userId) {
  const ids=rows.filter(r=>!r.is_del&&!r.account_deleted&&r.status!==6).map(r=>r.email_id);
  const attachments=ids.length ? (await c.env.db.prepare(`SELECT email_id,att_id,filename,mime_type,size,key,type,content_id FROM attachments WHERE user_id=? AND email_id IN (${ids.map(()=>'?').join(',')}) ORDER BY att_id`).bind(userId,...ids).all()).results : [];
- return Promise.all(rows.map(row=>dto(c,row,userId,attachments.filter(a=>a.email_id===row.email_id))));
+ const organizations=new Map();
+ if (ids.length && await organizationReady(c)) {
+  const orgRows=(await c.env.db.prepare(`${orgSelect} AND email_id IN (${ids.map(()=>'?').join(',')})`).bind(userId,...ids).all()).results;
+  for (const org of orgRows) organizations.set(org.email_id,{folder:org.folder,important:org.important===1});
+ }
+ return Promise.all(rows.map(row=>dto(c,row,userId,attachments.filter(a=>a.email_id===row.email_id),organizations.get(row.email_id))));
 }
 async function cursor(c,payload) { return jwtUtils.generateToken(c,{scope:'sync-v1',...payload}); }
 const appService = {
@@ -158,20 +174,34 @@ const appService = {
   const included = new Set(events.map(event => event.message_id).filter(Boolean));
   const messages = Array.from(included, id => mapped.get(id) || tombstone(id));
   const nextAfter = hasMore ? events.at(-1).seq : until;
-  return {messages,accounts,cursor:await cursor(c,{v:1,epoch:meta.epoch,userId,after:nextAfter,until:hasMore?until:null,...(batch>limit&&hasMore&&warmup>1?{warmup:warmup-1}:{})}),hasMore,reset:!valid};
+  return {messages,accounts,cursor:await cursor(c,{v:1,epoch:meta.epoch,userId,after:nextAfter,until:hasMore?until:null,...(batch>limit&&hasMore&&warmup>1?{warmup:warmup-1}:{})}),hasMore,reset:!valid,canOrganize:await organizationReady(c)};
  },
  async message(c,userId,id,includeDeleted=false) {
   const row = await c.env.db.prepare(`${select} WHERE e.email_id=? AND e.user_id=?`).bind(numberId(id),userId).first();
   if(!row||row.account_deleted||(!includeDeleted&&row.is_del)) throw new BizError('Message not found',404);
-  return dto(c,row,userId);
+  const org = row.is_del || !(await organizationReady(c)) ? null :
+   await c.env.db.prepare(`${orgSelect} AND email_id=?`).bind(userId,row.email_id).first();
+  return dto(c,row,userId,null,org?{folder:org.folder,important:org.important===1}:null);
  },
  async messages(c,userId,q) {
   await rate(c,`search:${userId}`,120,60);
   const conditions=['e.user_id=?','e.is_del=0','a.is_del=0','a.user_id=e.user_id','e.status!=6'],args=[userId];
   if(q.accountId) {conditions.push('e.account_id=?');args.push(numberId(q.accountId));}
-  if(q.folder==='inbox'||q.folder==='sent') {conditions.push('e.type=?');args.push(q.folder==='sent'?1:0);}
+  const orgFilter=['archive','spam','important'].includes(q.folder)||q.important!==undefined;
+  const canOrganize=await organizationReady(c);
+  if (orgFilter && !canOrganize) throw new BizError('Organization is not available on this server',400);
+  const orged=`EXISTS(SELECT 1 FROM app_mail_organization o WHERE o.user_id=e.user_id AND o.email_id=e.email_id AND o.folder=?)`;
+  if(q.folder==='inbox') {conditions.push('e.type=0');if(canOrganize)conditions.push(`NOT EXISTS(SELECT 1 FROM app_mail_organization o WHERE o.user_id=e.user_id AND o.email_id=e.email_id AND o.folder IN ('archive','spam'))`);}
+  else if(q.folder==='sent') {conditions.push('e.type=?');args.push(1);}
   else if(q.folder==='starred') conditions.push('EXISTS(SELECT 1 FROM star s WHERE s.user_id=e.user_id AND s.email_id=e.email_id)');
+  else if(q.folder==='archive'||q.folder==='spam') {conditions.push(`e.type=0 AND ${orged}`);args.push(q.folder);}
+  else if(q.folder==='important') conditions.push(`EXISTS(SELECT 1 FROM app_mail_organization o WHERE o.user_id=e.user_id AND o.email_id=e.email_id AND o.important=1)`);
   else if(q.folder) throw new BizError('Invalid folder',400);
+  else if(canOrganize) {conditions.push(`NOT (e.type=0 AND ${orged})`);args.push('spam');}
+  if(q.important!==undefined) {
+   if(!['true','false'].includes(q.important)) throw new BizError('Invalid important filter',400);
+   conditions.push(`${q.important==='false'?'NOT ':''}EXISTS(SELECT 1 FROM app_mail_organization o WHERE o.user_id=e.user_id AND o.email_id=e.email_id AND o.important=1)`);
+  }
   const contains=column=>`instr(lower(COALESCE(${column},'')),lower(?))>0`;
   for (const key of ['from', 'to', 'cc', 'bcc', 'subject']) {
    if (q[key]?.length > 200) throw new BizError('Search field too long',400);
@@ -225,9 +255,16 @@ const appService = {
  },
  async action(c,userId,p) {
   const operationId=operation(p.operationId),messageId=numberId(p.messageId);
-  if(!['read','star','delete'].includes(p.kind)||typeof p.value!=='boolean') throw new BizError('Invalid action',400);
+  if(!['read','star','delete','archive','spam','important'].includes(p.kind)||typeof p.value!=='boolean') throw new BizError('Invalid action',400);
   if(p.kind==='delete') await permission(c,userId,'email:delete');
+  const organizing=['archive','spam','important'].includes(p.kind);
+  if (organizing && !(await organizationReady(c))) throw new BizError('Organization is not available on this server',400);
   await this.message(c,userId,messageId,true);
+  if (organizing) {
+   const target=await c.env.db.prepare('SELECT type,status FROM email WHERE email_id=? AND user_id=?').bind(messageId,userId).first();
+   if(!target||target.status===6) throw new BizError('Message not found',404);
+   if(p.kind!=='important'&&target.type!==0) throw new BizError('Only received mail can be filed',403);
+  }
   const hash=await fingerprint({messageId,kind:p.kind,value:p.value});
   const old=await c.env.db.prepare('SELECT fingerprint FROM app_action WHERE user_id=? AND operation_id=?').bind(userId,operationId).first();
   if(old&&old.fingerprint!==hash) throw new BizError('Operation ID reused with different payload',409);
@@ -235,6 +272,26 @@ const appService = {
    const gate='NOT EXISTS(SELECT 1 FROM app_action WHERE user_id=? AND operation_id=?)';
    const owns='EXISTS(SELECT 1 FROM account a WHERE a.account_id=email.account_id AND a.user_id=email.user_id AND a.is_del=0)';
    const statements=[];
+   if(p.kind==='important') {
+    if(p.value) statements.push(c.env.db.prepare(`INSERT INTO app_mail_organization(user_id,email_id,folder,important) SELECT ?,?,'inbox',1
+     WHERE EXISTS(SELECT 1 FROM email WHERE email_id=? AND user_id=? AND status!=6 AND ${owns}) AND ${gate}
+     ON CONFLICT(user_id,email_id) DO UPDATE SET important=1`).bind(userId,messageId,messageId,userId,userId,operationId));
+    else statements.push(c.env.db.prepare(`UPDATE app_mail_organization SET important=0
+     WHERE user_id=? AND email_id=?
+     AND EXISTS(SELECT 1 FROM email WHERE email.email_id=app_mail_organization.email_id AND email.user_id=app_mail_organization.user_id AND email.status!=6 AND ${owns}) AND ${gate}`).bind(userId,messageId,userId,operationId));
+    statements.push(c.env.db.prepare(`DELETE FROM app_mail_organization WHERE user_id=? AND email_id=? AND folder='inbox' AND important=0 AND ${gate}`).bind(userId,messageId,userId,operationId));
+   }
+   else if(p.kind==='archive'||p.kind==='spam') {
+    if(p.value) statements.push(c.env.db.prepare(`INSERT INTO app_mail_organization(user_id,email_id,folder,important) SELECT ?,?,?,0
+     WHERE EXISTS(SELECT 1 FROM email WHERE email_id=? AND user_id=? AND type=0 AND status!=6 AND ${owns}) AND ${gate}
+     ON CONFLICT(user_id,email_id) DO UPDATE SET folder=excluded.folder`).bind(userId,messageId,p.kind,messageId,userId,userId,operationId));
+    else {
+     statements.push(c.env.db.prepare(`UPDATE app_mail_organization SET folder='inbox'
+      WHERE user_id=? AND email_id=? AND folder=?
+      AND EXISTS(SELECT 1 FROM email WHERE email.email_id=app_mail_organization.email_id AND email.user_id=app_mail_organization.user_id AND email.status!=6 AND ${owns}) AND ${gate}`).bind(userId,messageId,p.kind,userId,operationId));
+     statements.push(c.env.db.prepare(`DELETE FROM app_mail_organization WHERE user_id=? AND email_id=? AND folder='inbox' AND important=0 AND ${gate}`).bind(userId,messageId,userId,operationId));
+    }
+   }
    if(p.kind==='read'||p.kind==='delete') statements.push(c.env.db.prepare(`UPDATE email SET ${p.kind==='read'?'unread':'is_del'}=? WHERE email_id=? AND user_id=? AND ${owns} AND ${gate}`).bind(p.value?1:0,messageId,userId,userId,operationId));
    else if(p.value) statements.push(c.env.db.prepare(`INSERT INTO star(user_id,email_id) SELECT ?,? WHERE EXISTS(SELECT 1 FROM email WHERE user_id=? AND email_id=? AND is_del=0 AND ${owns}) AND NOT EXISTS(SELECT 1 FROM star WHERE user_id=? AND email_id=?) AND ${gate}`).bind(userId,messageId,userId,messageId,userId,messageId,userId,operationId));
    else statements.push(c.env.db.prepare(`DELETE FROM star WHERE email_id=? AND user_id=? AND EXISTS(SELECT 1 FROM email WHERE email.email_id=star.email_id AND email.user_id=star.user_id AND ${owns}) AND ${gate}`).bind(messageId,userId,userId,operationId));

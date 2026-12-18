@@ -11,13 +11,14 @@ InlineAttachment(id: Long, name: String, mimeType: String, size: Long, reference
 Message(id: Long, accountId: Long, fromAddress: String, fromName: String,
  subject: String, text: String, html: String, to: List<String>, cc: List<String>,
  bcc: List<String>, receivedAt: String, folder: String, read: Boolean,
- starred: Boolean, deleted: Boolean, status: Int, attachments: List<Attachment>,
+ starred: Boolean, important: Boolean, deleted: Boolean, status: Int,
+ attachments: List<Attachment>,
  inlineAttachments: List<InlineAttachment> = emptyList())
 SyncPage(messages: List<Message>, accounts: List<Account>, cursor: String,
- hasMore: Boolean, reset: Boolean)
+ hasMore: Boolean, reset: Boolean, canOrganize: Boolean)
 ```
 
-All properties present, non-null, arrays default empty. `inlineAttachments` metadata exposes no object keys; reference is `cid:cloud-mail-ID`. Known authorized inline IMG storage/CID sources in native html are rewritten to that reference; external sources are preserved and clients block tracking by default. Legacy stored/Web HTML is unchanged. Native detail can hydrate numeric authorized image attachments into safe data URLs with byte/signature checks. `folder` is `inbox` or `sent`. `receivedAt` is UTC ISO-8601. `status` retains existing Worker enum (0 received, 1 sent, 2 delivered, 3 bounced, 4 complained, 5 delayed, 6 saving, 7 no recipient, 8 failed). Deleted/purged/unowned messages are tombstones: id plus `deleted=true`, other properties safe defaults. Clients remove cached bodies/attachments for tombstones. BCC only returned for sender's sent copy, never received copy. Attachments carry numeric IDs, never storage keys.
+All properties present, non-null, arrays default empty. `inlineAttachments` metadata exposes no object keys; reference is `cid:cloud-mail-ID`. Known authorized inline IMG storage/CID sources in native html are rewritten to that reference; external sources are preserved and clients block tracking by default. Legacy stored/Web HTML is unchanged. Native detail can hydrate numeric authorized image attachments into safe data URLs with byte/signature checks. `folder` is `inbox` or `sent`; once migration 0003 is applied, received mail can also report `archive` or `spam`. Sent mail always reports `sent` regardless of organization rows. `important` is an independent boolean, `false` by default including tombstones, and combineable with any folder. `receivedAt` is UTC ISO-8601. `status` retains existing Worker enum (0 received, 1 sent, 2 delivered, 3 bounced, 4 complained, 5 delayed, 6 saving, 7 no recipient, 8 failed). Deleted/purged/unowned messages are tombstones: id plus `deleted=true`, other properties safe defaults. Clients remove cached bodies/attachments for tombstones. BCC only returned for sender's sent copy, never received copy. Attachments carry numeric IDs, never storage keys.
 
 ## Routes
 
@@ -27,7 +28,7 @@ All properties present, non-null, arrays default empty. `inlineAttachments` meta
 | DELETE `/logout` | none | null; revokes current session |
 | GET `/accounts` | none | `List<Account>` (complete replacement) |
 | GET `/sync` | `cursor?`, `limit?` (positive, capped at 10), `batch?` (positive, capped at 90) | `SyncPage` |
-| GET `/messages` | `q?`, `from?`, `to?`, `cc?`, `bcc?`, `subject?`, `folder?` inbox/sent/starred, `accountId?`, `read?`, `starred?`, `hasAttachment?` true/false, `after?` ISO date, `before?` ISO date, `next?`, `limit?` | `{messages,next:String?}` |
+| GET `/messages` | `q?`, `from?`, `to?`, `cc?`, `bcc?`, `subject?`, `folder?` inbox/sent/starred/archive/spam/important, `accountId?`, `read?`, `starred?`, `important?` true/false, `hasAttachment?` true/false, `after?` ISO date, `before?` ISO date, `next?`, `limit?` | `{messages,next:String?}` |
 | GET `/messages/:id` | none | `Message` |
 | POST `/actions` | `{operationId,messageId,kind,value}` | `{operationId,message:Message}` |
 | POST `/send` | see below | `{operationId,status,messageId:Long?}` |
@@ -35,7 +36,7 @@ All properties present, non-null, arrays default empty. `inlineAttachments` meta
 | POST `/send/release` | `{operationId}` | recorded status or an atomic reservation of the missing ID as `failed` |
 | GET `/attachments/:id` | none | binary, authenticated owner check, safe attachment disposition |
 
-`operationId` is a random UUID (8–128 ASCII letters/digits/_/- accepted). Actions kind `read`, `star`, `delete`; explicit boolean value required. `delete=false` restores soft-deleted mail (Undo). Reusing ID with a different action/send payload returns 409. Actions are transactionally idempotent; replay returns current authoritative message. Non-idempotent legacy send is never auto-retried.
+`operationId` is a random UUID (8–128 ASCII letters/digits/_/- accepted). Actions kind `read`, `star`, `delete`, `archive`, `spam`, `important`; explicit boolean value required. `delete=false` restores soft-deleted mail (Undo). Reusing ID with a different action/send payload returns 409. Actions are transactionally idempotent; replay returns current authoritative message. Non-idempotent legacy send is never auto-retried.
 
 Send JSON: `{operationId,accountId,to:[String],cc:[String],bcc:[String],subject,text,html,replyToId:Long?,attachments:[{name,mimeType,contentBase64}]}`. At least one To address; ≤50 total recipients, ≤10 attachments, ≤20 MiB aggregate decoded attachments, ≤1 MiB body, safe filenames; Worker request cap 30 MiB. HTML supplied by composer must escape plain text. Existing sender account and reply mail must belong to caller. Resend keys remain only in Worker. `status` is `sent`, `pending`, `uncertain`, or `failed`. A durable D1 operation claims the request before sending. Resend receives a user-scoped idempotency key. Repeated POST never invokes provider twice; it returns persisted status. A timed-out/interrupted pending operation is reported uncertain after five minutes. Never automatically resubmit uncertain sends with a new ID. Keep local draft until status sent. Failed/uncertain operation cannot be restarted by same ID; user must review before creating a new operation.
 
@@ -48,6 +49,12 @@ Native replies use the address that owns the original message. A mismatched `acc
 Optional [cross-device drafts](draft-sync.md) use an active version index, single-record GET, conditional PUT and a conditional DELETE before sending. Apply migration 0002 before enabling those routes. The sender and original reply account must match for both drafts and delivery.
 
 ## Search semantics
+
+Organization requires the additive migration `0003_app_organization.sql`; `SyncPage.canOrganize` reports server capability and is `false` until it is applied. Organization state is sparse in `app_mail_organization(user_id,email_id,folder,important)`: unfiled, unimportant mail has no row and behaves as folder `inbox`, important `false`. Soft delete and undo preserve filing and importance; physical removal or ownership transfer to another user drops the row inside the same transaction. Every organization write emits an atomic `app_change_log` event, so sync replays folder/important changes like any other mutation.
+
+`archive` and `spam` actions apply only to received mail (`type` 0); using them on sent mail returns 403, and unknown or unowned messages return 404, before any reservation. `true` moves the message to the requested folder (even from the other folder); `false` returns it to `inbox` only when it currently sits in that folder, otherwise it is a no-op. The `important` action is allowed on both sent and received mail and never changes the folder. All three are idempotent under their operation ID like other actions; replay returns the authoritative message. They require no additional role permission beyond mailbox ownership, matching `read`/`star`. Organization actions and organization folder/important filters return 400 when the migration is missing.
+
+`GET /messages` folder semantics: `inbox` is received mail filed nowhere else; `archive`/`spam` match only the exact folder; `important` matches important mail of either type; `starred` is unchanged and does not exclude spam. Without a `folder` parameter, results include archived mail but exclude spam; `folder=spam` is the only way to list spam. The optional `important` filter (`true`/`false`) combines with any folder including `spam`.
 
 Search covers all active mail in the selected address scope unless a folder is specified. Fields combine with AND. Each of `q`, `from`, `to`, `cc`, `bcc` and `subject` is a literal substring up to 200 characters. From matches the sender's address or display name. To and Cc match their respective recipient addresses. Free text and Bcc filters can only match Bcc on the sender's copy. SQLite lowercasing folds ASCII, while local Kotlin matching can also fold non-ASCII characters. Date-only endpoints include the entire UTC day. The attachment filter excludes inline images.
 

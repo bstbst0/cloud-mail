@@ -5,6 +5,7 @@ import { schema } from './synthetic-schema.mjs';
 
 const v1 = env.TEST_MIGRATIONS.find(m => m.name === '0001_app_v1.sql');
 const drafts = env.TEST_MIGRATIONS.find(m => m.name === '0002_app_drafts.sql');
+const organization = env.TEST_MIGRATIONS.find(m => m.name === '0003_app_organization.sql');
 const runBatch = queries => env.db.batch(queries.map(query => env.db.prepare(query)));
 
 beforeEach(() => {
@@ -48,10 +49,10 @@ async function existingData() {
     return rows.map(r => r.results);
 }
 
-async function expectOnlyV1() {
+async function expectOnlyV1(extra = []) {
     const rows = await env.db.prepare("SELECT name FROM sqlite_master WHERE name GLOB 'app_draft*' OR tbl_name GLOB 'app_draft*'").all();
     expect(rows.results).toEqual([]);
-    expect((await env.db.prepare('SELECT name FROM d1_migrations ORDER BY id').all()).results).toEqual([{ name: v1.name }]);
+    expect((await env.db.prepare('SELECT name FROM d1_migrations ORDER BY id').all()).results).toEqual([{ name: v1.name }, ...extra]);
 }
 
 describe('Additive draft migration against synthetic D1', () => {
@@ -131,12 +132,12 @@ describe('Additive draft migration against synthetic D1', () => {
             "DELETE FROM app_rate_limit WHERE bucket GLOB 'drafts:*'",
             "DELETE FROM d1_migrations WHERE name = '0002_app_drafts.sql'",
         ]);
-        await expectOnlyV1();
+        await expectOnlyV1([{ name: organization.name }]);
         expect(await existingData()).toEqual(before);
         expect((await request('/account/list', legacy)).code).toBe(200);
         expect((await request('/app/v1/accounts', tokens[1])).code).toBe(200);
         expect((await request('/app/v1/drafts', tokens[1])).code).toBe(500);
-        await expectOnlyV1();
+        await expectOnlyV1([{ name: organization.name }]);
         await env.db.prepare("UPDATE account SET name = 'Edited after rollback' WHERE account_id = 1").run();
         await applyD1Migrations(env.db, [drafts]);
         expect((await request('/app/v1/drafts', tokens[1])).data).toEqual({ drafts: [], next: null });

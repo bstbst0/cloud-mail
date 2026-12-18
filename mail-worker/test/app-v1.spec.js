@@ -358,3 +358,112 @@ describe('Durable send operations with an isolated Resend test double', () => {
   expect((await request('/app/v1/send',tokens[1],'POST',{...send(),attachments:Array.from({length:11},()=>({name:'x',mimeType:'text/plain',contentBase64:'YQ=='}))})).code).toBe(413);
  });
 });
+
+describe('Additive mail organization with archive, spam and important', () => {
+ const org=(kind,value,id=11,operationId=`fixture-${kind}`)=>({operationId,messageId:id,kind,value});
+ const insertSent=async(id,userId)=>env.db.prepare("INSERT INTO email(email_id,user_id,account_id,send_email,name,subject,text,content,recipient,type,unread) VALUES (?,?,?,'user@example.com','Me','Sent fixture','body','<p>x','[]',1,0)").bind(id,userId,userId).run();
+ const orgRow=(id,userId=1)=>env.db.prepare('SELECT folder,important FROM app_mail_organization WHERE user_id=? AND email_id=?').bind(userId,id).first();
+
+ it('reports capability, default fields and emits sync events for organization writes',async () => {
+  const page=(await request('/app/v1/sync',tokens[1])).data;
+  expect(page.canOrganize).toBe(true);
+  const message=page.messages.find(x=>x.id===11);
+  expect(message).toMatchObject({folder:'inbox',important:false});
+  const cursor=page.cursor;
+  await request('/app/v1/actions',tokens[1],'POST',org('important',true));
+  const next=(await request(`/app/v1/sync?cursor=${encodeURIComponent(cursor)}`,tokens[1])).data;
+  expect(next.messages.find(x=>x.id===11)).toMatchObject({important:true,folder:'inbox'});
+  await env.db.prepare('DELETE FROM email WHERE email_id=12').run();
+  const tomb=(await request(`/app/v1/sync?cursor=${encodeURIComponent(next.cursor)}`,tokens[1])).data.messages.find(x=>x.id===12);
+  expect(tomb).toMatchObject({deleted:true,important:false,folder:'inbox'});
+ });
+
+ it('files and unfiles archive and spam idempotently with direct moves',async () => {
+  const first=await request('/app/v1/actions',tokens[1],'POST',org('archive',true));
+  expect(first.data.message.folder).toBe('archive');
+  expect((await request('/app/v1/actions',tokens[1],'POST',org('archive',true))).code).toBe(200);
+  expect((await request('/app/v1/actions',tokens[1],'POST',{...org('archive',true),value:false})).code).toBe(409);
+  expect((await orgRow(11)).folder).toBe('archive');
+  const moved=await request('/app/v1/actions',tokens[1],'POST',org('spam',true,11,'fixture-spam-1'));
+  expect(moved.data.message.folder).toBe('spam');
+  expect((await orgRow(11)).folder).toBe('spam');
+  // Unfiling with the wrong kind is a no-op; with the matching kind it returns to inbox.
+  const wrong=await request('/app/v1/actions',tokens[1],'POST',org('archive',false,11,'fixture-unfile-wrong'));
+  expect(wrong.data.message.folder).toBe('spam');
+  const right=await request('/app/v1/actions',tokens[1],'POST',org('spam',false,11,'fixture-unfile-right'));
+  expect(right.data.message.folder).toBe('inbox');
+  expect(await orgRow(11)).toBeNull();
+ });
+
+ it('keeps important independent of folder and allows it on sent mail',async () => {
+  await insertSent(31,1);
+  expect((await request('/app/v1/actions',tokens[1],'POST',org('archive',true,31,'fixture-sent-arch'))).code).toBe(403);
+  expect((await request('/app/v1/actions',tokens[1],'POST',org('spam',false,31,'fixture-sent-spam'))).code).toBe(403);
+  const sent=await request('/app/v1/actions',tokens[1],'POST',org('important',true,31,'fixture-sent-imp'));
+  expect(sent.data.message).toMatchObject({folder:'sent',important:true});
+  await request('/app/v1/actions',tokens[1],'POST',org('important',true,11,'fixture-imp-1'));
+  await request('/app/v1/actions',tokens[1],'POST',org('archive',true,11,'fixture-arch-1'));
+  expect(await orgRow(11)).toMatchObject({folder:'archive',important:1});
+  const both=(await request('/app/v1/messages/11',tokens[1])).data;
+  expect(both).toMatchObject({folder:'archive',important:true});
+  await request('/app/v1/actions',tokens[1],'POST',org('important',false,11,'fixture-imp-0'));
+  expect(await orgRow(11)).toMatchObject({folder:'archive',important:0});
+  // Unmarking inbox mail retires the sparse row entirely.
+  await request('/app/v1/actions',tokens[1],'POST',org('important',true,12,'fixture-imp-12'));
+  await request('/app/v1/actions',tokens[1],'POST',org('important',false,12,'fixture-unimp-12'));
+  expect(await orgRow(12)).toBeNull();
+ });
+
+ it('isolates organization across users and guards missing or unowned mail',async () => {
+  expect((await request('/app/v1/actions',tokens[1],'POST',org('archive',true,21,'fixture-idor-arch'))).code).toBe(404);
+  expect((await request('/app/v1/actions',tokens[1],'POST',org('archive',true,99,'fixture-missing'))).code).toBe(404);
+  expect((await request('/app/v1/actions',tokens[1],'POST',org('important',true,21,'fixture-idor-imp'))).code).toBe(404);
+  expect(await orgRow(21,2)).toBeNull();
+ });
+
+ it('filters folders with archive-inclusive and spam-exclusive defaults',async () => {
+  await request('/app/v1/actions',tokens[1],'POST',org('archive',true,11,'fixture-f-arch'));
+  await request('/app/v1/actions',tokens[1],'POST',org('spam',true,12,'fixture-f-spam'));
+  await request('/app/v1/actions',tokens[1],'POST',org('important',true,12,'fixture-f-imp'));
+  const ids=async query=>(await request(`/app/v1/messages?${query}`,tokens[1])).data.messages.map(m=>m.id);
+  expect(await ids('')).toEqual([11]);
+  expect(await ids('folder=inbox')).toEqual([]);
+  expect(await ids('folder=archive')).toEqual([11]);
+  expect(await ids('folder=spam')).toEqual([12]);
+  expect(await ids('folder=spam&important=true')).toEqual([12]);
+  expect(await ids('folder=spam&important=false')).toEqual([]);
+  expect(await ids('folder=important')).toEqual([12]);
+  expect((await request('/app/v1/messages?folder=trash',tokens[1])).code).toBe(400);
+  expect((await request('/app/v1/messages?important=maybe',tokens[1])).code).toBe(400);
+ });
+
+ it('preserves filing across soft delete and undo but cleans physical removal and transfer',async () => {
+  await request('/app/v1/actions',tokens[1],'POST',org('archive',true,11,'fixture-p-arch'));
+  await request('/app/v1/actions',tokens[1],'POST',org('delete',true,11,'fixture-p-del'));
+  expect(await orgRow(11)).toMatchObject({folder:'archive'});
+  await request('/app/v1/actions',tokens[1],'POST',org('delete',false,11,'fixture-p-undo'));
+  expect((await request('/app/v1/messages/11',tokens[1])).data.folder).toBe('archive');
+  await request('/app/v1/actions',tokens[1],'POST',org('spam',true,12,'fixture-p-spam12'));
+  expect(await orgRow(12)).toMatchObject({folder:'spam'});
+  await env.db.prepare('DELETE FROM email WHERE email_id=12').run();
+  expect(await orgRow(12)).toBeNull();
+  await env.db.prepare('UPDATE email SET user_id=2,account_id=2 WHERE email_id=11').run();
+  expect(await orgRow(11)).toBeNull();
+ });
+
+ it('degrades cleanly when the migration is rolled back',async () => {
+  for (const trigger of ['app_org_insert','app_org_update','app_org_delete','app_org_email_delete','app_org_email_transfer'])
+   await env.db.prepare(`DROP TRIGGER IF EXISTS ${trigger}`).run();
+  await env.db.prepare('DROP TABLE IF EXISTS app_mail_organization').run();
+  const page=(await request('/app/v1/sync',tokens[1])).data;
+  expect(page.canOrganize).toBe(false);
+  expect(page.messages.find(x=>x.id===11)).toMatchObject({folder:'inbox',important:false});
+  expect((await request('/app/v1/messages/11',tokens[1])).code).toBe(200);
+  expect((await request('/app/v1/actions',tokens[1],'POST',org('archive',true))).code).toBe(400);
+  expect((await request('/app/v1/actions',tokens[1],'POST',org('important',true))).code).toBe(400);
+  expect((await request('/app/v1/messages?folder=archive',tokens[1])).code).toBe(400);
+  expect((await request('/app/v1/messages?important=true',tokens[1])).code).toBe(400);
+  expect((await request('/app/v1/messages',tokens[1])).code).toBe(200);
+  expect((await request('/app/v1/actions',tokens[1],'POST',action('star',true,11,'fixture-plain-star'))).code).toBe(200);
+ });
+});
