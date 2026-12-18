@@ -28,6 +28,30 @@ internal class TestPlatform(private val client: HttpClient, private val attachme
 }
 class RepositoryTest {
     private val account = Account(1, "me@example.com")
+    @Test fun readsExistingEncryptedRowsAcrossSliceBoundariesAndOwners() {
+        HttpClient(testEngine { error("Offline cache test") }).use { client ->
+            val base = TestPlatform(client)
+            base.databaseDriver().use { driver ->
+                val db = MailDatabase(driver)
+                val platform = object : PlatformServices by base { override fun databaseDriver() = driver }
+                val cache = MailStore(platform).apply { owner = "fixture#1" }
+                for (length in listOf(524287, 524288, 524289, 1048576, 1048577)) {
+                    val empty = Draft("draft", 1, subject = "舊草稿")
+                    val padding = length - MailJson.encodeToString(empty).encodeToByteArray().size
+                    val draft = empty.copy(text = "x".repeat(padding))
+                    val payload = platform.encrypt(MailJson.encodeToString(draft).encodeToByteArray())
+                    assertEquals(length, payload.size)
+                    db.cacheQueries.upsert("fixture#1", "draft", draft.id, payload)
+                    assertEquals(draft, cache.draft(draft.id))
+                    assertEquals(draft, cache.drafts().single())
+                }
+                cache.owner = "fixture#2"
+                assertNull(cache.draft("draft"))
+                assertTrue(cache.drafts().isEmpty())
+            }
+        }
+    }
+
     private fun page(messages:List<Message>, cursor:String="c1", reset:Boolean=false, more:Boolean=false) = SyncPage(messages,listOf(account),cursor,more,reset)
     @Test fun interruptedInitialResetAndRejectedCursorReplaysStaySilentAcrossRestart() = runTest {
         for (scenario in listOf("initial", "reset", "rejected")) {
@@ -116,14 +140,14 @@ class RepositoryTest {
                     open().merge(SyncPage(emptyList(), accounts, "stable", false))
                     assertFailsWith<MailException> { repository().sync() }
                     assertEquals("middle", open().cursor())
-                    val pending = MailDatabase(driver).cacheQueries.entries("device", "arrival").executeAsList().single()
+                    val pending = MailDatabase(driver).cacheQueries.entries(1024, "device", "arrival").executeAsList().single()
                     assertNotEquals("[5,7,8]", pending.payload.decodeToString())
                     assertEquals("[5,7,8]", platform.decrypt(pending.payload).decodeToString())
                     blocked = false
                     val expected = if (reset) emptyList() else listOf(5L, 6L)
                     assertEquals(expected, repository().sync().map { it.id })
                     assertTrue(repository().sync().isEmpty())
-                    assertTrue(MailDatabase(driver).cacheQueries.entries("device", "arrival").executeAsList().isEmpty())
+                    assertTrue(MailDatabase(driver).cacheQueries.entryIds("device", "arrival").executeAsList().isEmpty())
                 }
             }
         }

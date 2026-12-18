@@ -4,6 +4,8 @@ import com.cloudmail.db.MailDatabase
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.encodeToString
 
+private const val WINDOW_BYTES = 512L * 1024
+
 /** All mailbox content, including queued actions and cursors, is authenticated-encrypted before SQL. */
 class MailStore(private val platform: PlatformServices) {
     val dispatcher get() = platform.cacheDispatcher
@@ -20,34 +22,70 @@ class MailStore(private val platform: PlatformServices) {
     internal fun mailbox(): Map<Long, Message> {
         val session = generation
         val prior = index.value
-        val revision = db.cacheQueries.entry(owner, "revision", "mail").executeAsOneOrNull()
+        val revision = db.cacheQueries.mailboxRevision(owner).executeAsOneOrNull()
         if (prior != null && prior.generation == session && prior.revision.contentEquals(revision)) return prior.rows
         val rows = summaries().associateBy { it.id }
         // Read the token before the scan, so a concurrent write always invalidates this snapshot.
         if (revision != null && generation == session) index.compareAndSet(prior, SummaryIndex(session, revision, rows))
         return rows
     }
-    private inline fun <reified T> all(kind: String): List<T> = db.cacheQueries.entries(owner, kind).executeAsList().map { MailJson.decodeFromString(platform.decrypt(it.payload).decodeToString()) }
+    // Keep the owner and SQLite snapshot fixed for every slice of an authenticated envelope.
+    private fun largePayload(partition: String, kind: String, id: String): ByteArray? = db.transactionWithResult {
+        fun part(offset: Int) = db.cacheQueries.entryPart(
+            (offset + 1L).toString(), WINDOW_BYTES.toString(), partition, kind, id
+        ).executeAsOneOrNull()
+
+        val first = part(0) ?: return@transactionWithResult null
+        val bytes = ByteArray(first.byteCount.toInt())
+        first.payload.copyInto(bytes)
+        var offset = first.payload.size
+        while (offset < bytes.size) {
+            val next = checkNotNull(part(offset))
+            check(next.byteCount == first.byteCount && next.payload.isNotEmpty())
+            next.payload.copyInto(bytes, offset)
+            offset += next.payload.size
+        }
+        bytes
+    }
+
+    private inline fun <reified T> decode(
+        partition: String, kind: String, id: String, byteCount: Long, payload: ByteArray
+    ): T? {
+        val bytes = if (byteCount <= WINDOW_BYTES) payload else largePayload(partition, kind, id) ?: return null
+        return MailJson.decodeFromString<T>(platform.decrypt(bytes).decodeToString())
+    }
+
+    private inline fun <reified T> one(kind: String, id: String): T? {
+        val partition = owner
+        val row = db.cacheQueries.entry(WINDOW_BYTES, partition, kind, id).executeAsOneOrNull() ?: return null
+        return decode(partition, kind, id, row.byteCount, row.payload)
+    }
+
+    private inline fun <reified T : Any> forEachEntry(kind: String, crossinline consume: (T) -> Unit) {
+        val partition = owner
+        db.cacheQueries.entries(WINDOW_BYTES, partition, kind) { id, byteCount, payload ->
+            decode<T>(partition, kind, id, byteCount, payload)?.let(consume)
+            Unit
+        }.executeAsList()
+    }
+
+    private inline fun <reified T : Any> all(kind: String): List<T> = buildList {
+        forEachEntry<T>(kind) { add(it) }
+    }
     private inline fun <reified T> put(kind: String, id: String, data: T) { db.cacheQueries.upsert(owner, kind, id, platform.encrypt(MailJson.encodeToString(data).encodeToByteArray())) }
     fun messages() = all<Message>("message")
     /** Decode one row at a time; list UI never retains every full HTML body. */
     fun summaries(search: MailSearch? = null): List<Message> = buildList {
-        db.cacheQueries.entries(owner, "message") { _, payload ->
-            val message = MailJson.decodeFromString<Message>(platform.decrypt(payload).decodeToString())
+        forEachEntry<Message>("message") { message ->
             if (search == null || search.matches(message)) add(message.summary())
-            Unit
-        }.executeAsList()
+        }
     }
-    fun message(id: Long): Message? = db.cacheQueries.entry(owner, "message", id.toString()).executeAsOneOrNull()?.let {
-        MailJson.decodeFromString<Message>(platform.decrypt(it).decodeToString())
-    }
+    fun message(id: Long): Message? = one("message", id.toString())
     fun messageIds() = db.cacheQueries.entryIds(owner, "message").executeAsList().mapNotNull { it.toLongOrNull() }.toSet()
     fun accounts() = all<Account>("account")
     fun pending() = all<PendingAction>("action").sortedBy { it.sequence }
     fun drafts() = all<Draft>("draft")
-    fun draft(id: String): Draft? = db.cacheQueries.entry(owner, "draft", id).executeAsOneOrNull()?.let {
-        MailJson.decodeFromString<Draft>(platform.decrypt(it).decodeToString())
-    }
+    fun draft(id: String): Draft? = one("draft", id)
     fun settings() = all<Settings>("settings").firstOrNull() ?: Settings()
     fun cursor() = all<String>("cursor").firstOrNull()
     // Older clients persisted partial initial cursors without a replay marker.

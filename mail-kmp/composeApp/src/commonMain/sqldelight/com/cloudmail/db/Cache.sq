@@ -5,10 +5,22 @@ CREATE TABLE encrypted_entry (
   payload BLOB NOT NULL,
   PRIMARY KEY(owner, kind, id)
 );
+-- Android CursorWindow cannot return a multi-MiB row. Leave large encrypted
+-- entries in place and read those separately in a single transaction.
 entries:
-SELECT id, payload FROM encrypted_entry WHERE owner = ? AND kind = ?;
+SELECT id, length(payload) AS byteCount,
+       CASE WHEN length(payload) <= :window THEN payload ELSE CAST('' AS BLOB) END AS payload
+FROM encrypted_entry WHERE owner = :owner AND kind = :kind;
 entry:
-SELECT payload FROM encrypted_entry WHERE owner = ? AND kind = ? AND id = ?;
+SELECT length(payload) AS byteCount,
+       CASE WHEN length(payload) <= :window THEN payload ELSE CAST('' AS BLOB) END AS payload
+FROM encrypted_entry WHERE owner = :owner AND kind = :kind AND id = :id;
+entryPart:
+SELECT length(payload) AS byteCount,
+       CAST(substr(payload, CAST(:start AS INTEGER), CAST(:window AS INTEGER)) AS BLOB) AS payload
+FROM encrypted_entry WHERE owner = :owner AND kind = :kind AND id = :id;
+mailboxRevision:
+SELECT payload FROM encrypted_entry WHERE owner = ? AND kind = 'revision' AND id = 'mail';
 entryIds:
 SELECT id FROM encrypted_entry WHERE owner = ? AND kind = ?;
 upsert:
