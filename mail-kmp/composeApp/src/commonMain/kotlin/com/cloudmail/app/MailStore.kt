@@ -79,8 +79,9 @@ class MailStore(private val platform: PlatformServices) {
     }
 
     // A nested slice query must use the same connection and snapshot as the outer cursor.
-    private inline fun <reified T : Any> forEachEntry(kind: String, crossinline consume: (T) -> Unit) = db.transaction {
-        val partition = owner
+    private inline fun <reified T : Any> forEachEntry(
+        kind: String, partition: String = owner, crossinline consume: (T) -> Unit
+    ) = db.transaction {
         db.cacheQueries.entries(WINDOW_BYTES, partition, kind) { id, byteCount, payload ->
             decode<T>(partition, kind, id, byteCount, payload)?.let(consume)
             Unit
@@ -92,11 +93,49 @@ class MailStore(private val platform: PlatformServices) {
     }
     private inline fun <reified T> put(kind: String, id: String, data: T) { db.cacheQueries.upsert(owner, kind, id, platform.encrypt(MailJson.encodeToString(data).encodeToByteArray())) }
     fun messages() = all<Message>("message")
-    /** Decode one row at a time; list UI never retains every full HTML body. */
-    fun summaries(search: MailSearch? = null): List<Message> = buildList {
-        forEachEntry<Message>("message") { message ->
-            if (search == null || search.matches(message)) add(message.summary())
+    // Android reserves the writer on transaction start. Read at most 512 KiB or one large
+    // envelope per transaction, then release the lock before asking the Keystore to decrypt.
+    private fun scanMessages(partition: String, consume: (Message) -> Unit): Boolean {
+        val revision = db.cacheQueries.mailboxRevision(partition).executeAsOneOrNull()
+        var after = ""
+        while (true) {
+            val payloads = db.transactionWithResult {
+                if (!revision.contentEquals(db.cacheQueries.mailboxRevision(partition).executeAsOneOrNull())) {
+                    return@transactionWithResult null
+                }
+                val sizes = db.cacheQueries.messageSizes(partition, after).executeAsList()
+                val first = sizes.firstOrNull() ?: return@transactionWithResult emptyList<ByteArray>()
+                if (first.byteCount > WINDOW_BYTES) {
+                    after = first.id
+                    return@transactionWithResult listOf(checkNotNull(largePayload(partition, "message", first.id)))
+                }
+                var bytes = 0L
+                for (entry in sizes) {
+                    bytes += entry.byteCount
+                    if (bytes > WINDOW_BYTES) break
+                    after = entry.id
+                }
+                db.cacheQueries.messagePayloads(partition, first.id, after).executeAsList()
+            }
+            if (payloads == null) return false
+            if (payloads.isEmpty()) return true
+            for (bytes in payloads) consume(MailJson.decodeFromString<Message>(platform.decrypt(bytes).decodeToString()))
         }
+    }
+
+    fun summaries(search: MailSearch? = null): List<Message> {
+        val partition = owner
+        val rows = mutableListOf<Message>()
+        fun include(message: Message) {
+            if (search == null || search.matches(message)) rows.add(message.summary())
+        }
+        // Never publish a mixed revision. Retry a racing update once before taking a single snapshot.
+        repeat(2) {
+            if (scanMessages(partition, ::include)) return rows
+            rows.clear()
+        }
+        forEachEntry<Message>("message", partition, ::include)
+        return rows
     }
     fun message(id: Long): Message? = one("message", id.toString())
     fun messageIds() = db.cacheQueries.entryIds(owner, "message").executeAsList().mapNotNull { it.toLongOrNull() }.toSet()
@@ -153,19 +192,41 @@ class MailStore(private val platform: PlatformServices) {
         markChanged(prior, prior?.let { listOf(message.summary()) })
     }
 
-    fun queue(action: PendingAction, optimistic: Message) = db.transaction {
-        put("action", action.operationId, action.copy(sequence = (pending().maxOfOrNull { it.sequence } ?: 0) + 1))
-        writeMessage(optimistic)
+    fun queue(action: PendingAction, fallback: Message) = db.transaction {
+        db.cacheQueries.reserveMailboxWrite(owner)
+        val saved = message(action.messageId)
+        if (action.messageId != fallback.id || (saved != null && saved.accountId != fallback.accountId)) return@transaction
+        // A view can still hold a row removed by a reset or address revocation.
+        if ((saved == null || accounts().none { it.id == fallback.accountId }) && cursor() != null) return@transaction
+        val actions = pending()
+        if (actions.any { it.operationId == action.operationId }) return@transaction
+        put("action", action.operationId, action.copy(sequence = (actions.lastOrNull()?.sequence ?: 0) + 1))
+        // Once delete was acknowledged the body is gone. Wait for the server to restore it.
+        if (saved?.deleted == true && actions.none { it.messageId == saved.id && it.kind == "delete" && it.value }) {
+            return@transaction
+        }
+        writeMessage(applyAction(saved ?: fallback, action))
     }
     fun acknowledge(action: PendingAction, message: Message) = db.transaction { db.cacheQueries.remove(owner, "action", action.operationId); saveMessage(message) }
     fun dropAction(action: PendingAction) = db.cacheQueries.remove(owner, "action", action.operationId)
     fun saveMessage(message: Message) = db.transaction {
-        var merged = if (message.deleted) message.tombstone() else message
+        db.cacheQueries.reserveMailboxWrite(owner)
+        if (message.deleted) {
+            // A successful DELETE returns an anonymous tombstone. Keep only a still-authorized
+            // association so Undo can be queued without trusting a stale message from the UI.
+            val accountId = if (message.accountId != 0L) message.accountId else {
+                message(message.id)?.accountId?.takeIf { id -> accounts().any { it.id == id } } ?: 0L
+            }
+            writeMessage(Message(message.id, accountId, deleted = true))
+            return@transaction
+        }
+        var merged = message
         pending().filter { it.messageId == message.id }.forEach { merged = applyAction(merged, it) }
         writeMessage(merged)
     }
     /** The page, cursor and notification suppression state commit together. */
     fun merge(page: SyncPage, startReplay: Boolean = page.reset, trackArrivals: Boolean = false) = db.transaction {
+        db.cacheQueries.reserveMailboxWrite(owner)
         // Keep the old ownership map until revoked intentions have been removed.
         // A reset otherwise erases the only account association of queued actions.
         // Normal pages need only their own prior bodies. Scan the mailbox only
@@ -229,6 +290,7 @@ class MailStore(private val platform: PlatformServices) {
     }
 
     internal fun takeArrivals(allowed: Set<Long>): List<Message> = db.transactionWithResult {
+        db.cacheQueries.reserveMailboxWrite(owner)
         val pending = all<List<Long>>("arrival")
         if (pending.isEmpty()) return@transactionWithResult emptyList()
         val arrivals = pending.flatten().distinct().sorted().mapNotNull { id ->

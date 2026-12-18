@@ -144,18 +144,25 @@ class UiSmokeTest {
                     Message(it.toLong(), 1, "sender@example.com", "Sender", "Letter $it", "A short message")
                 }
             )
-            val state = mutableStateOf(mailbox(100))
+            val state = mutableStateOf(mailbox(10))
             setContent {
                 DisposableEffect(vm) { onDispose { vm.dispose() } }
                 MailWorkspace(state.value, vm)
             }
+            fun rowTop(subject: String) = onNodeWithText(subject).assertIsDisplayed().fetchSemanticsNode().positionInRoot.y
+            val initialTop = rowTop("Letter 9")
+            runOnIdle { state.value = mailbox(100) }
+            waitForIdle()
+            assertEquals(initialTop, rowTop("Letter 9"))
+            screenshot("sync-jump-compact")
+            onNodeWithContentDescription("Jump to newest message").assertIsDisplayed().performClick()
+            onNodeWithText("Letter 100").assertIsDisplayed()
+            onNodeWithContentDescription("Jump to newest message").assertDoesNotExist()
             onNode(hasScrollToIndexAction()).performScrollToIndex(38)
-            val row = onNodeWithText("Letter 61").assertIsDisplayed()
-            val top = row.fetchSemanticsNode().positionInRoot.y
+            val top = rowTop("Letter 61")
             runOnIdle { state.value = mailbox(640) }
             waitForIdle()
-            row.assertIsDisplayed()
-            kotlin.test.assertEquals(top, row.fetchSemanticsNode().positionInRoot.y)
+            assertEquals(top, rowTop("Letter 61"))
         }
 
     @Test fun compactComposerExplainsWhyANewerDraftWasKept() = runDesktopComposeUiTest(width = 420, height = 780) {

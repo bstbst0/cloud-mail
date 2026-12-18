@@ -4,9 +4,67 @@ import app.cash.sqldelight.db.SqlDriver
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import com.cloudmail.db.MailDatabase
 import java.nio.file.Files
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.*
 
 class DesktopPersistenceTest {
+    @Test fun foregroundActionsAndBackgroundPagesCommitTogetherOnSeparateConnections() {
+        val directory = Files.createTempDirectory("cloud-mail-writers")
+        val url = "jdbc:sqlite:${directory.resolve("mail.db")}?journal_mode=WAL"
+        val platform = TestPlatform(io.ktor.client.HttpClient(testEngine { error("Network unused") }))
+        val drivers = List(2) { JdbcSqliteDriver(url) }
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            MailDatabase.Schema.create(drivers.first())
+            val (foreground, background) = drivers.map { driver ->
+                MailStore(object : PlatformServices by platform {
+                    override fun databaseDriver() = driver
+                }).apply { owner = "same-owner" }
+            }
+            val accounts = listOf(Account(1, "reader@example.invalid"))
+            val original = Message(1, 1, subject = "Initial", text = "original")
+            foreground.merge(SyncPage(listOf(original), accounts, "0", false))
+            val repo = MailRepository(foreground) { error("Offline") }
+            val barrier = CyclicBarrier(2)
+            for (step in 1..20) {
+                val updated = original.copy(subject = "Updated $step", text = "Body $step")
+                val sync = pool.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    background.merge(SyncPage(listOf(updated), accounts, "$step", false))
+                }
+                val action = pool.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    repo.action(original, "star", step % 2 == 1, "star-$step")
+                }
+                sync.get(10, TimeUnit.SECONDS)
+                action.get(10, TimeUnit.SECONDS)
+                assertEquals(updated.copy(starred = step % 2 == 1), foreground.message(1))
+                assertEquals("$step", foreground.cursor())
+                assertEquals((1L..step.toLong()).toList(), background.pending().map { it.sequence })
+            }
+            repo.action(original, "star", true, "star-20")
+            assertFalse(foreground.message(1)!!.starred)
+            assertEquals(20, foreground.pending().size)
+            background.merge(SyncPage(emptyList(), accounts, "reset", false, reset = true))
+            repo.action(original, "read", true, "stale-after-reset")
+            assertNull(foreground.message(1))
+            assertEquals(20, foreground.pending().size)
+            background.merge(SyncPage(listOf(original), accounts, "back", false))
+            background.merge(SyncPage(emptyList(), emptyList(), "revoked", false))
+            repo.action(original, "read", true, "stale")
+            assertNull(foreground.message(1))
+            assertTrue(foreground.pending().isEmpty())
+        } finally {
+            pool.shutdownNow()
+            pool.awaitTermination(10, TimeUnit.SECONDS)
+            drivers.forEach { it.close() }
+            platform.httpClient().close()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun lastChunkedRowBelongsToTheSnapshotThatReturnedTheFirstRow() {
         val directory = Files.createTempDirectory("mail-snapshot")
         val url = "jdbc:sqlite:${directory.resolve("mail.db")}?journal_mode=WAL"
@@ -42,6 +100,11 @@ class DesktopPersistenceTest {
                 assertEquals(listOf("previous", "previous"), snapshot.map { it.subject })
                 assertTrue(last.html == snapshot.last().html)
                 assertEquals(next.map { it.subject }, reader.messages().sortedBy { it.id }.map { it.subject })
+
+                writer.merge(SyncPage(listOf(first, last), accounts, "before", false, reset = true))
+                concurrentCommit = { writer.merge(SyncPage(next, accounts, "after", false, reset = true)) }
+                assertEquals(next.map { it.summary() }, reader.summaries().sortedBy { it.id })
+                assertNull(concurrentCommit)
             }
         } finally {
             readDriver.close()
