@@ -62,7 +62,7 @@ async function fixture(t, path = '/message') {
     if (url.pathname === path) {
       return route.fulfill({
         contentType: 'text/html',
-        body: '<!doctype html><link rel="stylesheet" href="/style.css"><div id="app"></div><script type="module" src="/fixture.js"></script>',
+        body: '<!doctype html><link rel="stylesheet" href="/style.css"><div id="main-content" tabindex="-1" style="height: 100%"><div id="app"></div></div><script type="module" src="/fixture.js"></script>',
       });
     }
     const asset = assets.get(url.pathname);
@@ -169,7 +169,9 @@ test('consenting during private image loading never bypasses the API or reloads 
     attList: [photo],
   });
   await page.getByText('Loading embedded images…').waitFor();
-  assert.ok(await button(page, 'Preview: Image.png').isDisabled());
+  // Inline loading is not a manual attachment action.
+  assert.ok(await button(page, 'Preview: Image.png').isEnabled());
+  assert.equal(await page.getByText('Loading attachment…').count(), 0);
   await consent(page).press('Space');
   await frame(page).locator('img[src^="https:"]').waitFor();
   finish();
@@ -434,6 +436,111 @@ test('per-file loading, cancellation and a retryable legacy API error remain ind
   assert.deepEqual(await page.evaluate(() => window.calls), [
     '/api/oss/attachments/image.png', '/api/oss/attachments/note.txt', '/api/oss/attachments/note.txt',
   ]);
+});
+
+test('inline images and attachment actions for the same file keep separate cancel scopes', async t => {
+  const page = await fixture(t);
+  await page.evaluate(png => {
+    window.calls = [];
+    window.aborted = 0;
+    window.fetch = async (url, { signal }) => {
+      window.calls.push(url);
+      return new Promise((resolve, reject) => {
+        window.release = () => resolve(new Response(new Uint8Array(png)));
+        signal.addEventListener('abort', () => { window.aborted++; reject(signal.reason); });
+      });
+    };
+  }, [...image]);
+  await read(page, { content: '<p>Chart</p><img src="attachments/image.png">', attList: [photo] });
+  await page.getByText('Loading embedded images…').waitFor();
+  const previewButton = button(page, 'Preview: Image.png');
+  const downloadButton = button(page, 'Download: Image.png');
+  assert.equal(await page.getByText('Loading attachment…').count(), 0);
+  assert.ok(await previewButton.isEnabled());
+  assert.ok(await downloadButton.isEnabled());
+
+  await downloadButton.press('Enter');
+  await page.getByText('Loading attachment…').waitFor();
+  assert.ok(await downloadButton.isDisabled());
+  await button(page, 'Cancel: Image.png').press('Enter');
+  await page.getByText('Loading attachment…').waitFor({ state: 'detached' });
+  assert.ok(await page.getByText('Loading embedded images…').isVisible());
+  assert.ok(await downloadButton.isEnabled());
+  assert.equal(await page.evaluate(() => window.aborted), 0);
+
+  await previewButton.press('Enter');
+  await page.getByText('Loading attachment…').waitFor();
+  await page.locator('.inline-status').getByRole('button', { name: 'Cancel', exact: true }).press('Enter');
+  await page.getByText('Stopped loading embedded images.').waitFor();
+  assert.ok(await page.getByText('Loading attachment…').isVisible());
+  assert.equal(await page.evaluate(() => window.aborted), 0);
+  await page.evaluate(() => window.release());
+  await page.locator('.el-image-viewer__img[src^="blob:"]').waitFor();
+  assert.equal(await frame(page).locator('img[src]').count(), 0);
+  await page.keyboard.press('Escape');
+  await page.locator('.el-image-viewer__img').waitFor({ state: 'detached' });
+  await button(page, 'Retry').press('Enter');
+  await frame(page).locator('img[src^="blob:"]').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.calls), ['/api/oss/attachments/image.png']);
+  assert.equal(await page.getByRole('alert').count(), 0);
+});
+
+test('a shared transfer stops only the inline scope at its byte budget', async t => {
+  const page = await fixture(t);
+  const downloaded = page.waitForEvent('download');
+  await page.evaluate(() => {
+    window.calls = 0;
+    window.fetch = async () => {
+      window.calls++;
+      await new Promise(resolve => { window.release = resolve; });
+      let sent = 0;
+      return new Response(new ReadableStream({
+        pull(controller) {
+          if (sent++ === 6) return controller.close();
+          controller.enqueue(new Uint8Array(1024 * 1024));
+        },
+      }));
+    };
+  });
+  await read(page, { content: '<p>Scan</p><img src="attachments/image.png">', attList: [{ ...photo, size: null }] });
+  await page.getByText('Loading embedded images…').waitFor();
+  await button(page, 'Download: Image.png').press('Enter');
+  await page.evaluate(() => window.release());
+  await page.getByText(/5 MiB/).waitFor();
+  const download = await downloaded;
+  assert.equal((await readFile(await download.path())).length, 6 * 1024 * 1024);
+  assert.equal(await page.evaluate(() => window.calls), 1);
+  assert.equal(await frame(page).locator('img[src]').count(), 0);
+  assert.equal(await page.getByRole('alert').count(), 0);
+});
+
+test('the preview is a labelled modal dialog and an account change moves focus to a safe target', async t => {
+  const page = await fixture(t);
+  await page.route('**/api/oss/**', route => route.fulfill({ contentType: 'application/octet-stream', body: image }));
+  await read(page, { text: 'Album', attList: [photo] });
+  const preview = button(page, 'Preview: Image.png');
+  await preview.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Preview: Image.png' });
+  await dialog.waitFor();
+  assert.equal(await dialog.getAttribute('aria-modal'), 'true');
+  assert.ok(await dialog.evaluate(element => element.contains(document.activeElement)));
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press(i % 2 ? 'Shift+Tab' : 'Tab');
+    await page.keyboard.press('Tab');
+    assert.ok(await dialog.evaluate(element => element.contains(document.activeElement)));
+  }
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'detached' });
+  assert.ok(await preview.evaluate(element => element === document.activeElement));
+
+  await preview.press('Enter');
+  await dialog.waitFor();
+  await page.evaluate(() => window.changeAccount());
+  await page.getByText('No messages found').waitFor();
+  assert.equal(await page.locator('.el-image-viewer__wrapper').count(), 0);
+  await page.waitForFunction(() => document.activeElement.id === 'main-content');
+  await page.waitForTimeout(100);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'main-content');
 });
 
 test('composer keyboard picker, removal, count limit and cancellation keep file selection atomic', async t => {

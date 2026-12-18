@@ -1,14 +1,19 @@
 const maxAttachmentBytes = 25 * 1024 * 1024;
 
 // Credentials go only to the configured API, never to a URL from a message.
+// byteLimit may be a function of the bytes received so far, letting shared
+// transfers lower or raise their cap while streaming.
 export async function privateAttachmentBlob(key, signal, byteLimit = maxAttachmentBytes) {
   const name = typeof key === 'string' && key.startsWith('attachments/') ? key.slice(12) : '';
   if (!name || /[\/\\\u0000-\u001f\u007f]/.test(name) || name === '.' || name === '..') {
     throw new Error('Invalid attachment key');
   }
-  const limit = Math.min(byteLimit, maxAttachmentBytes);
-  const tooLarge = () => new RangeError(limit === maxAttachmentBytes ? 'Attachment exceeds 25 MiB' : 'Inline image limit exceeded');
-  if (!Number.isSafeInteger(limit) || limit <= 0) throw tooLarge();
+  const tooLarge = (limit = maxAttachmentBytes) => new RangeError(limit === maxAttachmentBytes ? 'Attachment exceeds 25 MiB' : 'Inline image limit exceeded');
+  const checkSize = received => {
+    const limit = Math.min(typeof byteLimit === 'function' ? byteLimit(received) : byteLimit, maxAttachmentBytes);
+    if (!Number.isSafeInteger(limit) || limit <= 0 || received > limit) throw tooLarge(limit);
+  };
+  checkSize(0);
 
   signal?.throwIfAborted();
   const api = (import.meta.env.VITE_BASE_URL || '/api').replace(/\/$/, '');
@@ -21,9 +26,12 @@ export async function privateAttachmentBlob(key, signal, byteLimit = maxAttachme
   });
   const type = response.headers.get('content-type') || 'application/octet-stream';
   // The legacy Worker may return a JSON error envelope with HTTP 200.
-  if (response.status === 413 || Number(response.headers.get('content-length')) > limit) {
+  try {
+    if (response.status === 413) throw tooLarge();
+    checkSize(Number(response.headers.get('content-length')) || 0);
+  } catch (error) {
     await response.body?.cancel();
-    throw tooLarge();
+    throw error;
   }
   if (!response.ok || !response.body || /^text\/html\b/i.test(type)) {
     await response.body?.cancel();
@@ -42,7 +50,7 @@ export async function privateAttachmentBlob(key, signal, byteLimit = maxAttachme
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > limit) throw tooLarge();
+      checkSize(size);
       if (legacyError && size > 4096) throw new Error('Attachment unavailable');
       parts.push(value);
     }

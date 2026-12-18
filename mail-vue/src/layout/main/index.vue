@@ -1,5 +1,5 @@
 <template>
-  <div :class="accountShow && hasPerm('account:query') ? 'main-box-show' : 'main-box-hide'">
+  <div id="main-content" tabindex="-1" :class="accountShow && hasPerm('account:query') ? 'main-box-show' : 'main-box-hide'">
     <div :class="accountShow && hasPerm('account:query') ? 'block-show' : 'block-hide'" @click="uiStore.accountShow = false"></div>
     <account  :class="accountShow && hasPerm('account:query') ? 'show' : 'hide'" />
     <router-view class="main-view" v-slot="{ Component,route }">
@@ -143,6 +143,11 @@ const handleResize = () => {
   }
 }
 
+
+/* Programmatic focus target when the active view is removed. */
+#main-content:focus {
+  outline: none;
+}
 
 .main-box-show {
   display: grid;
