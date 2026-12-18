@@ -14,10 +14,14 @@ export function formatBytes(bytes) {
     return `${size} ${units[i]}`;
 }
 
-export function fileToBase64(file, type = false) {
+export function fileToBase64(file, type = false, signal) {
     return new Promise((resolve, reject) => {
+        signal?.throwIfAborted();
         const reader = new FileReader();
-        reader.readAsDataURL(file);
+        const abort = () => reader.abort();
+        signal?.addEventListener('abort', abort, { once: true });
+        reader.onloadend = () => signal?.removeEventListener('abort', abort);
+        reader.onabort = () => reject(signal?.reason || new DOMException('Reading cancelled', 'AbortError'));
         reader.onload = () => {
             if (type) {
                 const base64 = reader.result;
@@ -27,7 +31,8 @@ export function fileToBase64(file, type = false) {
                 resolve(base64);
             }
         };
-        reader.onerror = reject;
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
     });
 }
 
