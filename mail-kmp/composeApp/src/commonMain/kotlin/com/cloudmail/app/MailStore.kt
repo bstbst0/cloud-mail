@@ -141,13 +141,26 @@ class MailStore(private val platform: PlatformServices) {
         val actions = pending()
         if (actions.any { it.operationId == action.operationId }) return@transaction
         put("action", action.operationId, action.copy(sequence = (actions.lastOrNull()?.sequence ?: 0) + 1))
+        // Once delete was acknowledged the body is gone. Wait for the server to restore it.
+        if (saved?.deleted == true && actions.none { it.messageId == saved.id && it.kind == "delete" && it.value }) {
+            return@transaction
+        }
         writeMessage(applyAction(saved ?: fallback, action))
     }
     fun acknowledge(action: PendingAction, message: Message) = db.transaction { db.cacheQueries.remove(owner, "action", action.operationId); saveMessage(message) }
     fun dropAction(action: PendingAction) = db.cacheQueries.remove(owner, "action", action.operationId)
     fun saveMessage(message: Message) = db.transaction {
         db.cacheQueries.reserveMailboxWrite(owner)
-        var merged = if (message.deleted) message.tombstone() else message
+        if (message.deleted) {
+            // A successful DELETE returns an anonymous tombstone. Keep only a still-authorized
+            // association so Undo can be queued without trusting a stale message from the UI.
+            val accountId = if (message.accountId != 0L) message.accountId else {
+                message(message.id)?.accountId?.takeIf { id -> accounts().any { it.id == id } } ?: 0L
+            }
+            writeMessage(Message(message.id, accountId, deleted = true))
+            return@transaction
+        }
+        var merged = message
         pending().filter { it.messageId == message.id }.forEach { merged = applyAction(merged, it) }
         writeMessage(merged)
     }
