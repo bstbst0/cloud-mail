@@ -16,10 +16,13 @@ import java.util.concurrent.TimeUnit
 class MailSyncWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     internal enum class SyncOutcome { Success, Retry, Failure }
 
-    override suspend fun doWork(): Result = when (syncOnce(applicationContext, skipIfForeground = true)) {
-        SyncOutcome.Success -> Result.success()
-        SyncOutcome.Retry -> if (runAttemptCount < 3) Result.retry() else Result.failure()
-        SyncOutcome.Failure -> Result.failure()
+    override suspend fun doWork(): Result {
+        if (!SystemMailSync.enabled(applicationContext)) return Result.success()
+        return when (syncOnce(applicationContext, skipIfForeground = !inputData.getBoolean("immediate", false))) {
+            SyncOutcome.Success -> Result.success()
+            SyncOutcome.Retry -> if (runAttemptCount < 3) Result.retry() else Result.failure()
+            SyncOutcome.Failure -> Result.failure()
+        }
     }
 
     companion object {
@@ -31,17 +34,18 @@ class MailSyncWorker(context: Context, parameters: WorkerParameters) : Coroutine
             val server = platform.secret("server") ?: return SyncOutcome.Success
             val store = MailStore(platform).apply { owner = "$server#${session.userId}" }
             if (session.expiresAt <= System.currentTimeMillis() / 1000) {
-                revokeSession(platform, encodedSession, store)
+                try { revokeSession(platform, encodedSession, store) } finally { store.close() }
                 return SyncOutcome.Success
             }
-            val initial = store.cursor() == null
             val client = platform.httpClient()
             return try {
                 val api = ApiClient(client, server) { session.token }
-                val arrived = MailRepository(store, sessionIsValid = { platform.secret("session") == encodedSession }, api = { api }).sync()
-                if (!initial && platform.secret("session") == encodedSession) platform.notifyMail(arrived)
+                MailRepository(store, sessionIsValid = { platform.secret("session") == encodedSession }, api = { api }).sync(
+                    onArrivals = { messages -> platform.notifyForSession(session, messages) }
+                )
+                if (platform.secret("session") == encodedSession) AndroidRuntime.onPushWakeUp?.invoke()
                 if (platform.secret("session") == encodedSession) {
-                    AndroidPush.syncTokenIfNeeded(context, platform, api, store.owner)
+                    AndroidPush.syncTokenIfNeeded(context, platform, api, store.owner, encodedSession)
                 }
                 SyncOutcome.Success
             } catch (error: MailException) {
@@ -57,6 +61,7 @@ class MailSyncWorker(context: Context, parameters: WorkerParameters) : Coroutine
                 SyncOutcome.Retry
             } finally {
                 client.close()
+                store.close()
             }
         }
 
@@ -87,9 +92,12 @@ class MailSyncWorker(context: Context, parameters: WorkerParameters) : Coroutine
         fun enqueueImmediate(context: Context) {
             val task = OneTimeWorkRequestBuilder<MailSyncWorker>()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .setInputData(workDataOf("immediate" to true))
+                .apply {
+                    if (Build.VERSION.SDK_INT >= 31) setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                }
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
-            WorkManager.getInstance(context).enqueueUniqueWork("mail-sync-now", ExistingWorkPolicy.REPLACE, task)
+            WorkManager.getInstance(context).enqueueUniqueWork("mail-sync-now", ExistingWorkPolicy.APPEND_OR_REPLACE, task)
         }
 
         fun cancel(context: Context) {
@@ -101,7 +109,7 @@ class MailSyncWorker(context: Context, parameters: WorkerParameters) : Coroutine
 }
 
 internal object MailNotifications {
-    @Synchronized fun show(context: Context, platform: PlatformServices, messages: List<Message>) {
+    fun show(context: Context, platform: PlatformServices, messages: List<Message>) {
         if (messages.isEmpty()) return
         synchronized(AndroidRuntime.sessionLock) {
             if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return

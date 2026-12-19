@@ -21,7 +21,10 @@ class MailRepository(val store: MailStore, private val sessionIsValid: () -> Boo
         currentCoroutineContext().ensureActive()
         if (store.generation != generation || !sessionIsValid()) throw CancellationException("Session changed")
     }
-    suspend fun sync(onPage: suspend (Int) -> Unit = {}): List<Message> = withContext(store.dispatcher) {
+    suspend fun sync(
+        onArrivals: (List<Message>) -> Unit = {},
+        onPage: suspend (Int) -> Unit = {}
+    ): List<Message> = withContext(store.dispatcher) {
         val generation = store.generation
         val client = api()
         return@withContext syncLock.withLock {
@@ -71,7 +74,13 @@ class MailRepository(val store: MailStore, private val sessionIsValid: () -> Boo
             checkSession(generation)
             if (replaying) return@withLock emptyList()
             // A later page can replace an arrival with a read, tombstone or revoked address.
-            store.takeArrivals(page.accounts.map { it.id }.toSet())
+            // Keep the encrypted queue until delivery returns. A cancelled sync must not
+            // consume notifications before the Android notification manager sees them.
+            val arrivals = store.pendingArrivals(page.accounts.map { it.id }.toSet()) ?: return@withLock emptyList()
+            checkSession(generation)
+            if (arrivals.isNotEmpty()) onArrivals(arrivals)
+            store.acknowledgeArrivals()
+            arrivals
         }
     }
     fun action(message: Message, kind: String, value: Boolean, operationId: String) {

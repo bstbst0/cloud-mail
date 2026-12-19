@@ -10,7 +10,9 @@ private const val WINDOW_BYTES = 512L * 1024
 /** All mailbox content, including queued actions and cursors, is authenticated-encrypted before SQL. */
 class MailStore(private val platform: PlatformServices) {
     val dispatcher get() = platform.cacheDispatcher
-    private val db = MailDatabase(platform.databaseDriver())
+    private val driver = platform.databaseDriver()
+    private val db = MailDatabase(driver)
+    internal fun close() = driver.close()
     var generation: Long = 0
         private set
     var owner: String = ""
@@ -178,6 +180,8 @@ class MailStore(private val platform: PlatformServices) {
 
     // Compare the database token within the write transaction. An external writer
     // invalidates the entire snapshot, even if we are only changing one preview.
+    internal fun previewsCurrent() = currentIndex()?.let { it.pending == null } == true
+
     private fun currentIndex() = index.value?.takeIf {
         it.generation == generation && it.revision.contentEquals(db.cacheQueries.mailboxRevision(owner).executeAsOneOrNull())
     }
@@ -252,8 +256,9 @@ class MailStore(private val platform: PlatformServices) {
                 message.accountId !in allowedAccounts &&
                     (message.accountId != 0L || cachedAccounts[message.id] !in allowedAccounts)
             }.map { it.id }
-        pending().filter { it.messageId in revokedIds }.forEach { dropAction(it) }
-        val queued = pending().groupBy { it.messageId }
+        val actions = pending()
+        actions.filter { it.messageId in revokedIds }.forEach { dropAction(it) }
+        val queued = actions.filterNot { it.messageId in revokedIds }.groupBy { it.messageId }
         if (page.reset) {
             // Only inline rows on this page need to stay readable until overwritten.
             if (inlineIds.isEmpty()) db.cacheQueries.clearKind(owner, "message")
@@ -303,16 +308,14 @@ class MailStore(private val platform: PlatformServices) {
         }
     }
 
-    internal fun takeArrivals(allowed: Set<Long>): List<Message> = db.transactionWithResult {
-        db.cacheQueries.reserveMailboxWrite(owner)
+    internal fun pendingArrivals(allowed: Set<Long>): List<Message>? = db.transactionWithResult {
         val pending = all<List<Long>>("arrival")
-        if (pending.isEmpty()) return@transactionWithResult emptyList()
-        val arrivals = pending.flatten().distinct().sorted().mapNotNull { id ->
+        if (pending.isEmpty()) return@transactionWithResult null
+        pending.flatten().distinct().sorted().mapNotNull { id ->
             message(id)?.takeIf { it.accountId in allowed && it.folder == "inbox" && !it.deleted }?.summary()
         }
-        db.cacheQueries.clearKind(owner, "arrival")
-        arrivals
     }
+    internal fun acknowledgeArrivals() = db.cacheQueries.clearKind(owner, "arrival")
     fun clear() = clearOwner(owner)
     fun clearOwner(owner: String) {
         db.cacheQueries.clearOwner(owner)

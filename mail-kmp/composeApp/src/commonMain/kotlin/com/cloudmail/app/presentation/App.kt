@@ -451,6 +451,14 @@ private fun MessageRows(state: AppState, vm: MailViewModel, list: LazyListState,
     SideEffect {
         val layout = list.layoutInfo
         if (state.search == null && state.messages.isNotEmpty()) {
+            // Follow new mail only at the resting top. Keep stable anchors during
+            // initial replay, active scrolling and split-pane reading.
+            val first = layout.visibleItemsInfo.firstOrNull()
+            if (!state.loading && state.selected == null && !list.isScrollInProgress &&
+                !list.canScrollBackward && first != null && first.key != state.messages.first().id) {
+                list.requestScrollToItem(0)
+                return@SideEffect
+            }
             // Keep the first surviving row at its old pixel offset, including after removals.
             for (item in layout.visibleItemsInfo) {
                 if (state.messages.getOrNull(item.index)?.id == item.key) break

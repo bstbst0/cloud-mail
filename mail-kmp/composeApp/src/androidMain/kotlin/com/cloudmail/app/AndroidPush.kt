@@ -7,9 +7,7 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
 
 internal object AndroidPushProtocol {
     private val tokenPattern = Regex("^[A-Za-z0-9_:\\-.~]{20,512}$")
@@ -39,13 +37,15 @@ internal object AndroidPush {
         }.getOrNull()
     }
 
-    suspend fun syncTokenIfNeeded(context: Context, platform: PlatformServices, api: ApiClient, owner: String) {
+    suspend fun syncTokenIfNeeded(context: Context, platform: PlatformServices, api: ApiClient, owner: String, encodedSession: String) {
         val token = currentToken(context) ?: return
         val key = "push-reg-$owner"
         if (!AndroidPushProtocol.shouldRegister(token, platform.secret(key))) return
         try {
             api.registerPushToken(token)
-            platform.putSecret(key, token)
+            synchronized(AndroidRuntime.sessionLock) {
+                if (platform.secret("session") == encodedSession) platform.putSecret(key, token)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: MailException) {
@@ -72,18 +72,14 @@ class CloudMailMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         if (!AndroidPushProtocol.isWakeUpPayload(remoteMessage.data)) return
-        val callback = AndroidRuntime.onPushWakeUp
-        if (AndroidRuntime.foreground && callback != null) {
-            callback()
-            return
-        }
-        val outcome = runBlocking {
-            withTimeoutOrNull(12_000L) {
-                MailSyncWorker.syncOnce(applicationContext, skipIfForeground = false)
-            }
-        }
-        if (outcome == null || outcome == MailSyncWorker.SyncOutcome.Retry) {
-            MailSyncWorker.enqueueImmediate(applicationContext)
-        }
+        applicationContext.getSharedPreferences("push-health", Context.MODE_PRIVATE)
+            .edit().putLong("received", System.currentTimeMillis()).apply()
+        // Hand off immediately. A cold process can be killed while waiting on the
+        // sync mutex, Keystore or network inside the short FCM callback window.
+        MailSyncWorker.enqueueImmediate(applicationContext)
+    }
+
+    override fun onDeletedMessages() {
+        MailSyncWorker.enqueueImmediate(applicationContext)
     }
 }

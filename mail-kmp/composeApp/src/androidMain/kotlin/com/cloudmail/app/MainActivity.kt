@@ -17,6 +17,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.lifecycle.ViewModelProvider
 import com.cloudmail.app.presentation.App
 
@@ -31,7 +35,7 @@ class MainActivity : ComponentActivity() {
     private var notification by mutableStateOf<NotificationTarget?>(null)
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { if (::mail.isInitialized) runOnUiThread { mail.refresh() } }
+        override fun onAvailable(network: Network) { if (::mail.isInitialized && AndroidRuntime.foreground) runOnUiThread { mail.refreshAutomatically() } }
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState); enableEdgeToEdge(); AndroidFiles.bind(pick, save)
@@ -66,17 +70,31 @@ class MainActivity : ComponentActivity() {
             App(mail)
         }
     }
+    override fun onResume() {
+        super.onResume()
+        mail.refreshNotificationStatus()
+    }
+
+    private var foregroundCheck: Job? = null
     private var stoppedAt: Long? = null
     override fun onStart() {
         super.onStart()
         AndroidRuntime.foreground = true
-        AndroidRuntime.onPushWakeUp = { runOnUiThread { mail.refresh() } }
+        AndroidRuntime.onPushWakeUp = { runOnUiThread { mail.onBackgroundSyncFinished() } }
         AndroidRuntime.onPushTokenRotated = { runOnUiThread { mail.refreshPushRegistration(force = true) } }
+        foregroundCheck = lifecycleScope.launch {
+            while (true) {
+                delay(if (mail.state.value.offline) 30_000L else 60_000L)
+                mail.refreshAutomatically()
+            }
+        }
         val lastStop = stoppedAt ?: return
         stoppedAt = null
-        if (!mail.state.value.loading && android.os.SystemClock.elapsedRealtime() - lastStop >= 30_000L) mail.refresh()
+        if (android.os.SystemClock.elapsedRealtime() - lastStop >= 3_000L) mail.refreshAutomatically()
+        else mail.onBackgroundSyncFinished()
     }
     override fun onStop() {
+        foregroundCheck?.cancel()
         AndroidRuntime.onPushWakeUp = null
         AndroidRuntime.onPushTokenRotated = null
         stoppedAt = android.os.SystemClock.elapsedRealtime()

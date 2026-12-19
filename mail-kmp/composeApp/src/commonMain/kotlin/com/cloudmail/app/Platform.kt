@@ -22,6 +22,12 @@ interface PlatformServices {
     suspend fun pickAttachments(): List<OutgoingAttachment>
     suspend fun saveAttachment(name: String, mimeType: String, bytes: ByteArray, action: String)
     fun notifyMail(messages: List<Message>) {}
+    fun notifyForSession(session: Session, messages: List<Message>) = notifyMail(messages)
+    fun notificationStatus(): String? = null
+    fun openNotificationSettings() {}
+    fun openSyncSettings() {}
+    fun automaticSyncEnabled() = true
+    val usesSystemScheduler: Boolean get() = false
     fun configureSync(minutes: Int) {}
 }
 expect fun createPlatformServices(): PlatformServices

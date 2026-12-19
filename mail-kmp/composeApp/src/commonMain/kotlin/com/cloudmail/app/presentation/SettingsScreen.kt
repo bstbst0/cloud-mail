@@ -161,11 +161,22 @@ private fun AccountSettings(state: AppState, vm: MailViewModel, onLogout: () -> 
         Text("Background interval", style = MaterialTheme.typography.bodyMedium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf(15, 30, 60).forEach { minutes -> FilterChip(selected = state.syncMinutes == minutes, onClick = { vm.updateSyncSettings(minutes) }, label = { Text("$minutes min") }) } }
         Text(
-            if (state.pushEnabled) "Instant push wake-up active · periodic fallback sync every ${state.syncMinutes} min."
+            if (state.pushRegistered) "Push registered · fallback sync every ${state.syncMinutes} min."
+            else if (state.pushEnabled) "Push registration pending · fallback sync every ${state.syncMinutes} min."
             else "Background timing follows system battery and network limits. Pull updates immediately with Sync now.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        state.notificationStatus?.let { status ->
+            Text(status, style = MaterialTheme.typography.bodySmall)
+            FlowRow {
+                TextButton(onClick = vm::openSyncSettings) { Text("Account sync") }
+                TextButton(onClick = vm::openNotificationSettings) { Text("Notification settings") }
+                if (state.pushEnabled) TextButton(onClick = { vm.refreshPushRegistration(force = true) }) {
+                    Text("Register again")
+                }
+            }
+        }
         OutlinedButton(onClick = vm::refresh, enabled = !state.loading) { Icon(Icons.Default.Sync, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Sync now") }
     }
     SettingsSection("Server & account") {

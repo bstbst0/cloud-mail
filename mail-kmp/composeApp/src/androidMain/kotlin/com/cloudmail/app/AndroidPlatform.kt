@@ -59,6 +59,8 @@ class AndroidPlatform(private val context: Context = AndroidRuntime.context) : P
     override fun secret(key: String): String? = preferences.getString(key, null)?.let { decrypt(Base64.decode(it, Base64.NO_WRAP)).decodeToString() }
     override fun putSecret(key: String, value: String?) = synchronized(AndroidRuntime.sessionLock) {
         if (key == "session" && value == null) {
+            context.getSharedPreferences("push-health", Context.MODE_PRIVATE).edit().clear().apply()
+            SystemMailSync.remove(context)
             val old = secret("session")?.let { runCatching { MailJson.decodeFromString<Session>(it) }.getOrNull() }
             val editor = preferences.edit()
             if (old != null) {
@@ -103,12 +105,53 @@ class AndroidPlatform(private val context: Context = AndroidRuntime.context) : P
         }
     }
     override fun configureSync(minutes: Int) {
+        SystemMailSync.configure(context)
         val clamped = minutes.coerceIn(15, 1440)
         if (secret("session") != null && preferences.getInt("sync-minutes", -1) != clamped) {
             preferences.edit().putInt("sync-minutes", clamped).apply(); MailSyncWorker.schedule(context, clamped.toLong())
         }
     }
-    override fun notifyMail(messages: List<Message>) = MailNotifications.show(context, this, messages)
+    override fun notifyForSession(session: Session, messages: List<Message>) {
+        synchronized(AndroidRuntime.sessionLock) {
+            val current = secret("session") ?: return
+            if (MailJson.decodeFromString<Session>(current).token == session.token) {
+                MailNotifications.show(context, this, messages)
+            }
+        }
+    }
+
+    override fun notificationStatus(): String {
+        val manager = context.getSystemService(android.app.NotificationManager::class.java)
+        val status = (if (SystemMailSync.enabled(context)) "Auto-sync on" else "Auto-sync off") + " · " + when {
+            !manager.areNotificationsEnabled() -> "Notifications blocked by Android"
+            manager.getNotificationChannel("mail")?.importance == android.app.NotificationManager.IMPORTANCE_NONE ->
+                "New mail channel muted"
+            else -> "Android notifications allowed"
+        }
+        val last = context.getSharedPreferences("push-health", Context.MODE_PRIVATE).getLong("received", 0)
+        return if (!supportsPushNotifications) status else status + " · " +
+            if (last == 0L) "No push recorded yet" else "Last push: ${java.text.DateFormat.getDateTimeInstance(
+                java.text.DateFormat.SHORT, java.text.DateFormat.MEDIUM).format(java.util.Date(last))}"
+    }
+
+    override fun automaticSyncEnabled() = SystemMailSync.enabled(context)
+    override val usesSystemScheduler = true
+    override fun openSyncSettings() {
+        SystemMailSync.reconnectIfRemoved(context)
+        context.startActivity(Intent(android.provider.Settings.ACTION_SYNC_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_AUTHORITIES, arrayOf("com.cloudmail.app.mail"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    override fun openNotificationSettings() {
+        val manager = context.getSystemService(android.app.NotificationManager::class.java)
+        val intent = if (manager.areNotificationsEnabled() && manager.getNotificationChannel("mail") != null)
+            Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, "mail")
+        else Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        context.startActivity(intent.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
 }
 
 /** Testable wire envelope; the production key supplier above always resolves Android Keystore. */

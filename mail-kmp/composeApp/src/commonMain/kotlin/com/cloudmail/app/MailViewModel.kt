@@ -44,7 +44,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
             attach(server, session)
             restoredSends = null
             publishCache()
-            refresh()
+            refreshAutomatically()
         } else {
             if (session != null) {
                 val owner = "$server#${session.userId}"
@@ -67,8 +67,26 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     }
     private fun startPolling() {
         syncJob?.cancel()
+        if (platform.usesSystemScheduler) return
         syncJob = sessionScope.launch { while (isActive) { delay(if (_state.value.offline) 30_000L else _state.value.syncMinutes.coerceAtLeast(15) * 60_000L); refresh() } }
     }
+    fun onBackgroundSyncFinished() {
+        if (_state.value.session != null) publishCache()
+    }
+
+    fun refreshNotificationStatus() {
+        val status = platform.notificationStatus()
+        _state.update { it.copy(notificationStatus = status) }
+    }
+
+    fun openSyncSettings() = platform.openSyncSettings()
+
+    fun refreshAutomatically() {
+        if (api != null && !state.value.loading && platform.automaticSyncEnabled()) refreshMailbox(automatic = true)
+    }
+
+    fun openNotificationSettings() = platform.openNotificationSettings()
+
     private fun publishCache() {
         cacheJob?.cancel()
         cacheJob = sessionScope.launch {
@@ -84,6 +102,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         if (snapshot.session == null) return
         val settings = store.settings()
         platform.configureSync(settings.syncMinutes)
+        val notificationStatus = platform.notificationStatus()
         val cached = store.mailbox()
         val selected = _state.value.selected?.let { store.message(it.id) }
         val accounts = store.accounts()
@@ -138,7 +157,8 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 defaultAccountId = settings.defaultAccountId?.takeIf { it in allowed }, gestureRead = settings.gestureRead,
                 gestureDelete = settings.gestureDelete, syncMinutes = settings.syncMinutes,
                 dynamicColor = settings.dynamicColor, preferHtml = settings.preferHtml,
-                inboxUnreadCount = inboxUnreadCount, pushEnabled = platform.supportsPushNotifications
+                inboxUnreadCount = inboxUnreadCount, pushEnabled = platform.supportsPushNotifications,
+                notificationStatus = notificationStatus
             )
         }
     }
@@ -173,18 +193,21 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
             } catch (error: Throwable) { report(error) }
         }
     }
-    fun refresh() {
+    fun refresh() = refreshMailbox(automatic = false)
+    private fun refreshMailbox(automatic: Boolean) {
         if (api == null) return
         if (refreshJob?.isActive == true) { refreshRequested = true; return }
         refreshJob = sessionScope.launch {
+            var silent = automatic && _state.value.messages.isNotEmpty()
             do {
                 refreshRequested = false
-                _state.update { it.copy(loading = true, error = null, syncProcessed = 0) }
+                if (!silent) _state.update { it.copy(loading = true, error = null, syncProcessed = 0) }
                 try {
                     val initial = withContext(platform.cacheDispatcher) { store.cursor() == null }
                     var published = 0
                     var lastPublication = TimeSource.Monotonic.markNow()
-                    val arrived = repository.sync { count ->
+                    val session = _state.value.session ?: return@launch
+                    repository.sync(onArrivals = { platform.notifyForSession(session, it) }) { count ->
                         val firstPages = count in 1..10 || (published < 100 && count >= 100)
                         if (count > published && (firstPages || lastPublication.elapsedNow().inWholeMilliseconds >= 1_500)) {
                             _state.update { it.copy(syncProcessed = count) }
@@ -194,9 +217,13 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                         }
                     }
                     currentCoroutineContext().ensureActive()
-                    publishCacheNow()
-                    if (!initial) platform.notifyMail(arrived)
-                    _state.update { it.copy(loading = false, offline = false) }
+                    // A quiet poll with no new rows need not decrypt the open HTML
+                    // message, reload drafts or sort thousands of unchanged previews.
+                    val unchanged = silent && withContext(platform.cacheDispatcher) {
+                        store.previewsCurrent() && store.accounts() == _state.value.accounts
+                    }
+                    if (!unchanged) publishCacheNow()
+                    _state.update { it.copy(loading = false, offline = false, error = if (it.offline) null else it.error) }
                     if (registeredPushToken == null) refreshPushRegistration()
                     resumeDeliveryChecks()
                     syncDraftsNow()
@@ -207,6 +234,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                     }
                     report(error)
                 }
+                silent = false
             } while (refreshRequested && isActive)
         }
     }
@@ -215,7 +243,11 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         val client = api ?: return
         val session = _state.value.session ?: return
         if (pushRegistrationJob?.isActive == true && !force) return
-        if (force) pushRegistrationJob?.cancel()
+        if (force) {
+            pushRegistrationJob?.cancel()
+            registeredPushToken = null
+            _state.update { it.copy(pushRegistered = false) }
+        }
         val generation = authenticationGeneration
         pushRegistrationJob = sessionScope.launch {
             try {
@@ -227,6 +259,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 currentCoroutineContext().ensureActive()
                 if (generation == authenticationGeneration && _state.value.session?.userId == session.userId) {
                     registeredPushToken = token
+                    _state.update { it.copy(pushRegistered = true) }
                 }
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error

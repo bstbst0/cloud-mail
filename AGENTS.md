@@ -38,3 +38,4 @@
 - 選用 Android FCM 推播：後端需套用 `mail-worker/migrations/0003_app_push.sql`（新增 `app_push_token` 與 session/user 撤銷刪除觸發器）並設定 Worker secret `FCM_SERVICE_ACCOUNT`；未設定時不查詢資料表也不發送外部請求。原生路由 `PUT/DELETE /api/app/v1/push/fcm` 僅接受 `app-v1` 工作階段，推播僅送純資料 `{type:"new_mail"}` 喚醒訊號。Android 建置可傳入 `-PcloudMailFirebaseConfig=<google-services.json>`（相對於 `mail-kmp/composeApp`）啟用 `FCM_ENABLED=true`，否則預設停用且維持 CI 相容。
 - Android 依賴注意：`firebase-messaging:24.1.2` 會間接帶入舊版 `androidx.fragment:1.1.0` 導致 `lintDebug` 報 `InvalidFragmentVersionForActivityResult`，已在 `libs.versions.toml` 與 `composeApp/build.gradle.kts` 顯式釘選 `androidx.fragment:1.3.6` 並更新 `verification-metadata.xml`；變更依賴時維持 strict verification。
 - Windows PowerShell 本地 `mail-worker` 測試建議設定 `$env:XDG_CONFIG_HOME = $env:TEMP` 以避免 Wrangler log 目錄 `EPERM`。
+- Android 系統同步使用單一 Cloud Mail 帳戶與私有 `com.cloudmail.app.mail` authority。AccountManager 不存信箱、密碼或 Token。自動查信、FCM 喚醒工作與週期工作須尊重系統和個別帳戶同步開關，手動下拉與系統「立即同步」仍可用。驗證時分開記錄 FCM 接受、裝置收到訊號、同步完成及通知顯示。
