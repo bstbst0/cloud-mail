@@ -219,7 +219,7 @@ class MailStore(private val platform: PlatformServices) {
             // A successful DELETE returns an anonymous tombstone. Keep only a still-authorized
             // association so Undo can be queued without trusting a stale message from the UI.
             val previous = if (message.accountId == 0L) message(message.id) else null
-            writeMessage(message.tombstone(previous, accounts().map { it.id }.toSet()))
+            writeMessage(message.tombstone(previous?.accountId, accounts().map { it.id }.toSet()))
             return@transaction
         }
         var merged = message
@@ -231,23 +231,34 @@ class MailStore(private val platform: PlatformServices) {
         db.cacheQueries.reserveMailboxWrite(owner)
         // Keep the old ownership map until revoked intentions have been removed.
         // A reset otherwise erases the only account association of queued actions.
-        // Normal pages need only their own prior bodies. Scan the mailbox only
-        // when ownership actually changes, to remove revoked-account intentions.
+        // Retain only ownership and IDs across the page. A single decoded inline
+        // image can be large, even when the incoming page contains only deletions.
         val priorAccounts = accounts()
         val allowedAccounts = page.accounts.map { it.id }.toSet()
         val ownershipChanged = priorAccounts.map { it.id }.toSet() != allowedAccounts
         val prior = if (!page.reset && !ownershipChanged && page.messages.isNotEmpty()) currentIndex() else null
         val changes = prior?.let { mutableListOf<Message>() }
-        val cachedMessages = if (ownershipChanged) summaries().associateBy { it.id }
-            else page.messages.mapNotNull { message(it.id) }.associateBy { it.id }
-        val revokedIds = cachedMessages.values.filter { it.accountId !in allowedAccounts }.map { it.id }.toSet() +
+        val inlineIds = mutableSetOf<Long>()
+        val cachedAccounts = if (ownershipChanged) summaries().associate { it.id to it.accountId }
+            else buildMap {
+                for (incoming in page.messages) {
+                    val cached = message(incoming.id) ?: continue
+                    put(cached.id, cached.accountId)
+                    if (cached.cachedHtmlSource.isNotEmpty()) inlineIds.add(cached.id)
+                }
+            }
+        val revokedIds = cachedAccounts.filterValues { it !in allowedAccounts }.keys +
             page.messages.filter { message ->
                 message.accountId !in allowedAccounts &&
-                    (message.accountId != 0L || cachedMessages[message.id]?.accountId !in allowedAccounts)
+                    (message.accountId != 0L || cachedAccounts[message.id] !in allowedAccounts)
             }.map { it.id }
         pending().filter { it.messageId in revokedIds }.forEach { dropAction(it) }
         val queued = pending().groupBy { it.messageId }
-        if (page.reset) db.cacheQueries.clearKind(owner, "message")
+        if (page.reset) {
+            // Only inline rows on this page need to stay readable until overwritten.
+            if (inlineIds.isEmpty()) db.cacheQueries.clearKind(owner, "message")
+            else db.cacheQueries.clearMessagesExcept(owner, inlineIds.map { it.toString() })
+        }
         revokedIds.forEach { db.cacheQueries.remove(owner, "message", it.toString()) }
         if (priorAccounts.toSet() != page.accounts.toSet()) {
             db.cacheQueries.clearKind(owner, "account")
@@ -267,18 +278,19 @@ class MailStore(private val platform: PlatformServices) {
             // An ordinary deletion keeps only its still-authorized local account
             // association, so a later page does not discard a legitimate undo.
             if (message.deleted || message.accountId !in allowedAccounts) {
-                val tombstone = message.tombstone(cachedMessages[message.id], allowedAccounts)
+                val tombstone = message.tombstone(cachedAccounts[message.id], allowedAccounts)
                 put("message", message.id.toString(), tombstone)
                 changes?.add(tombstone)
             } else {
-                val cached = cachedMessages[message.id]?.takeIf { it.accountId in allowedAccounts }
+                val known = cachedAccounts[message.id] in allowedAccounts
+                val cached = if (known && message.id in inlineIds) this@MailStore.message(message.id) else null
                 var merged = if (cached != null && cached.cachedHtmlSource == message.html && cached.cachedHtmlSource.isNotEmpty()) {
                     message.copy(html = cached.html, cachedHtmlSource = cached.cachedHtmlSource)
                 } else message
                 queued[message.id].orEmpty().forEach { merged = applyAction(merged, it) }
                 put("message", merged.id.toString(), merged)
                 changes?.add(merged.summary())
-                if (cached == null && !merged.deleted) inserted += merged.id
+                if (!known && !merged.deleted) inserted += merged.id
             }
         }
         if (page.reset || revokedIds.isNotEmpty() || page.messages.isNotEmpty()) markChanged(prior, changes)
@@ -307,8 +319,8 @@ class MailStore(private val platform: PlatformServices) {
         if (owner == this.owner) index.value = null
     }
 }
-private fun Message.tombstone(previous: Message?, allowed: Set<Long>): Message {
-    val association = if (accountId == 0L) previous?.accountId else accountId
+private fun Message.tombstone(previousAccount: Long?, allowed: Set<Long>): Message {
+    val association = if (accountId == 0L) previousAccount else accountId
     return Message(id, association?.takeIf { it in allowed } ?: 0L, deleted = true)
 }
 internal fun Message.summary() = copy(text = text.take(512), html = "", inlineAttachments = emptyList(), cachedHtmlSource = "")

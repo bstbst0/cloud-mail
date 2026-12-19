@@ -47,5 +47,7 @@ remove:
 DELETE FROM encrypted_entry WHERE owner = ? AND kind = ? AND id = ?;
 clearKind:
 DELETE FROM encrypted_entry WHERE owner = ? AND kind = ?;
+clearMessagesExcept:
+DELETE FROM encrypted_entry WHERE owner = ? AND kind = 'message' AND id NOT IN :preserved;
 clearOwner:
 DELETE FROM encrypted_entry WHERE owner = ?;
