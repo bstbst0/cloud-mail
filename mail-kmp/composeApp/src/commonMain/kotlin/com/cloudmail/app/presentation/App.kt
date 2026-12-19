@@ -3,6 +3,9 @@
 package com.cloudmail.app.presentation
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -137,7 +140,7 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
     }
     BoxWithConstraints(Modifier.fillMaxSize().then(keyboard).focusRequester(workspaceFocus).focusable()) {
         val scale = (state.textScale * LocalDensity.current.fontScale).coerceIn(1f, 1.6f)
-        val navigationWidth = MailSpace.navigation * scale
+        val navigationWidth = if (maxWidth < 720.dp) (maxWidth * .88f).coerceAtMost(360.dp) else MailSpace.navigation * scale
         val expanded = maxWidth >= 1100.dp
         val split = maxWidth >= 720.dp
         val listWidth = if (expanded) {
@@ -182,7 +185,12 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
         }
         val content: @Composable () -> Unit = {
             Scaffold(snackbarHost = { SnackbarHost(snackbars) }, topBar = {
-                if (drawer != null) TopAppBar(
+                if (drawer != null && !split && state.selected != null && !settings && !showDrafts) {
+                    MessageToolbar(state.selected, vm, ::confirmDelete, onBack = { vm.select(null) })
+                } else if (drawer != null && !split && !settings && !showDrafts && !showSearch) {
+                    MobileMailboxHeader(state, mailboxList, onMenu = { scope.launch { drawer.open() } },
+                        onSearch = ::openSearch, onAddress = vm::setAccount, onRefresh = vm::refresh)
+                } else if (drawer != null) TopAppBar(
                     title = {
                         Column {
                             Text(when {
@@ -206,8 +214,25 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                         IconButton(onClick = vm::refresh, enabled = !state.loading) { Icon(Icons.Default.Refresh, "Refresh messages") }
                     },
                 )
+            }, bottomBar = {
+                if (!split && !settings && !showSearch && state.selected == null) {
+                    MobileFolders(state, showDrafts) { target ->
+                        if (target == "drafts") showDrafts = true
+                        else {
+                            if (!showDrafts && state.folder == target) mailboxList.requestScrollToItem(0)
+                            else vm.setFolder(target)
+                            showDrafts = false
+                        }
+                    }
+                }
             }, floatingActionButton = {
-                if (!settings && state.accounts.isNotEmpty() && state.composer == null && state.selected == null && !expanded) ExtendedFloatingActionButton(onClick = { vm.compose() }, icon = { Icon(Icons.Default.Edit, null) }, text = { Text("Compose") })
+                if (!settings && state.accounts.isNotEmpty() && state.composer == null && state.selected == null && !expanded) ExtendedFloatingActionButton(
+                    onClick = { vm.compose() },
+                    expanded = !mailboxList.canScrollBackward || showDrafts,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(18.dp),
+                    icon = { Icon(Icons.Default.Edit, "Compose mail") }, text = { Text("Compose") }
+                )
             }) { padding ->
                 Row(Modifier.fillMaxSize().padding(padding)) {
                     if (expanded) {
@@ -238,7 +263,7 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                                 VerticalDivider()
                                 Box(Modifier.weight(1f).fillMaxHeight()) { state.selected?.let { MessageDetail(it, state, vm, ::confirmDelete) } ?: EmptyPane("A little space to focus", "Choose a message to read it here.", Icons.Default.MarkEmailRead) }
                             }
-                            state.selected != null -> MessageDetail(state.selected, state, vm, ::confirmDelete)
+                            state.selected != null -> MessageDetail(state.selected, state, vm, ::confirmDelete, embeddedToolbar = false)
                             else -> MessageList(state, vm, mailboxList, ::confirmDelete)
                         }
                     }
@@ -540,7 +565,7 @@ private fun MessageRows(state: AppState, vm: MailViewModel, list: LazyListState,
                 DropdownMenuItem(text = { Text("Delete") }, onClick = { contextMenu = false; onDelete(message) })
             }
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
+
         }
         if (state.nextSearchPage != null) item {
             TextButton(vm::moreSearchResults, Modifier.fillMaxWidth(), enabled = !state.searching) {
@@ -559,43 +584,61 @@ private fun MessageRow(message: Message, selected: Boolean, accountLabel: String
     val (avatarBg, avatarFg) = senderAvatarColors(avatarSeed, isDark)
     val dateLabel = remember(message.receivedAt) { formatMailListDate(message.receivedAt) }
     Surface(onClick = onClick, color = bg, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "${if (!message.read) "Unread, " else ""}$person, ${message.subject}, ${message.receivedAt}" }) {
-        Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Box(Modifier.size(40.dp).background(avatarBg, CircleShape), contentAlignment = Alignment.Center) {
-                Text(person.take(1).uppercase(), style = MaterialTheme.typography.titleMedium, color = avatarFg)
+        Row(Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Box(Modifier.padding(top = 2.dp).size(42.dp).background(avatarBg, CircleShape), contentAlignment = Alignment.Center) {
+                Text(person.take(1).uppercase(), style = MaterialTheme.typography.titleLarge, color = avatarFg)
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (!message.read) {
-                        Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
-                    }
-                    Text(person, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, fontWeight = if (message.read) FontWeight.Normal else FontWeight.Bold)
-                    Text(
-                        dateLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = if (message.read) FontWeight.Normal else FontWeight.SemiBold,
-                        color = if (message.read) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
-                    )
+            Column(Modifier.weight(1f)) {
+                Row(Modifier.padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(person, Modifier.weight(1f).padding(end = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyLarge, fontWeight = if (message.read) FontWeight.Normal else FontWeight.Bold)
+                    Text(dateLabel, style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (message.read) FontWeight.Normal else FontWeight.Bold,
+                        color = if (message.read) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
                 }
-                Text(message.subject.ifBlank { "(No subject)" }, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, fontWeight = if (message.read) FontWeight.Normal else FontWeight.SemiBold)
-                Text(remember(message.text) { message.text.take(512).replace(Regex("\\s+"), " ").take(180) }, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(message.subject.ifBlank { "(No subject)" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium, fontWeight = if (message.read) FontWeight.Normal else FontWeight.SemiBold)
+                        val preview = remember(message.text) { message.text.take(512).replace(Regex("""\s+"""), " ").trim() }
+                        if (preview.isNotEmpty()) Text(preview, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    IconButton(onStar) {
+                        Icon(if (message.starred) Icons.Default.Star else Icons.Default.StarBorder,
+                            if (message.starred) "Remove star" else "Star message",
+                            tint = if (message.starred) (if (isDark) Color(0xFFFFD36A) else Color(0xFFAC6800))
+                                else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(22.dp))
+                    }
+                }
                 if (!accountLabel.isNullOrBlank() || message.attachments.isNotEmpty()) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (!accountLabel.isNullOrBlank()) {
-                            Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.small) {
-                                Text(accountLabel, Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
+                    Row(Modifier.padding(end = 12.dp, top = 3.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (message.attachments.isNotEmpty()) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.AttachFile, null, Modifier.size(14.dp))
-                                Text(" ${message.attachments.size} attachment${if (message.attachments.size == 1) "" else "s"}", style = MaterialTheme.typography.labelSmall)
+                            Surface(Modifier.weight(1f, fill = false), shape = CircleShape,
+                                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                                Row(Modifier.padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    val file = message.attachments.first()
+                                    val image = file.mimeType.startsWith("image/")
+                                    val pdf = file.mimeType == "application/pdf"
+                                    Icon(when { image -> Icons.Default.Image; pdf -> Icons.Default.PictureAsPdf; else -> Icons.Default.AttachFile },
+                                        null, Modifier.size(16.dp), tint = if (image || pdf) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(message.attachments.first().name, Modifier.weight(1f, fill = false), maxLines = 1,
+                                        overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.labelMedium)
+                                    if (message.attachments.size > 1) Text(" +${message.attachments.size - 1}", style = MaterialTheme.typography.labelMedium)
+                                }
                             }
                         }
+                        if (!accountLabel.isNullOrBlank()) Text(accountLabel, Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                            color = MaterialTheme.colorScheme.primary)
                     }
                 }
-                if (message.folder == "sent") Text(deliveryLabel(message.status), style = MaterialTheme.typography.labelSmall, color = if (message.status in listOf(3, 4, 8)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                if (message.folder == "sent") Text(deliveryLabel(message.status), style = MaterialTheme.typography.labelSmall,
+                    color = if (message.status in listOf(3, 4, 8)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            IconButton(onStar, Modifier.size(48.dp)) { Icon(if (message.starred) Icons.Default.Star else Icons.Default.StarBorder, if (message.starred) "Remove star" else "Star message", tint = if (message.starred) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp)) }
         }
     }
 }
@@ -619,6 +662,85 @@ internal fun StatusBanner(text: String, error: Boolean, retry: () -> Unit, dismi
             Text(text, Modifier.weight(1f).padding(vertical = 10.dp), style = MaterialTheme.typography.bodySmall)
             TextButton(retry) { Text("Retry") }
             dismiss?.let { IconButton(it) { Icon(Icons.Default.Close, "Dismiss error", Modifier.size(18.dp)) } }
+        }
+    }
+}
+
+@Composable
+private fun MobileMailboxHeader(
+    state: AppState, list: LazyListState, onMenu: () -> Unit, onSearch: () -> Unit,
+    onAddress: (Long?) -> Unit, onRefresh: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    var choosing by remember { mutableStateOf(false) }
+    val selected = state.accounts.firstOrNull { it.id == state.selectedAccountId }
+    val identity = selected?.email ?: state.session?.email.orEmpty()
+    Column(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 14.dp)) {
+        Surface(Modifier.fillMaxWidth().padding(top = 10.dp), shape = CircleShape, color = colors.surfaceContainer) {
+            Row(Modifier.heightIn(min = 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onMenu) { Icon(Icons.Default.Menu, "Open navigation") }
+                Box(Modifier.weight(1f).heightIn(min = 48.dp).clickable(onClick = onSearch)
+                    .semantics { contentDescription = "Search all mail" }, contentAlignment = Alignment.CenterStart) {
+                    Text("Search in mail", Modifier.padding(start = 6.dp), style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
+                }
+                IconButton(onClick = { choosing = true }, modifier = Modifier.semantics { contentDescription = "Switch address" }) {
+                    Box(Modifier.size(34.dp).background(colors.primary, CircleShape), contentAlignment = Alignment.Center) {
+                        Text(identity.firstOrNull()?.uppercase() ?: "C", color = colors.onPrimary, style = MaterialTheme.typography.titleMedium)
+                    }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(folderTitle(state.folder), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(selected?.email ?: messageCount(state), Modifier.weight(1f).padding(start = 10.dp),
+                style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            JumpToNewest(list)
+            IconButton(onClick = onRefresh, enabled = !state.loading) { Icon(Icons.Default.Refresh, "Refresh messages", Modifier.size(21.dp)) }
+        }
+    }
+    if (choosing) ModalBottomSheet(onDismissRequest = { choosing = false }) {
+        var query by remember { mutableStateOf("") }
+        Text("Switch address", Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.titleLarge)
+        if (state.accounts.size > 6) OutlinedTextField(query, { query = it },
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), singleLine = true,
+            label = { Text("Find an address") }, leadingIcon = { Icon(Icons.Default.Search, null) })
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp).imePadding(), contentPadding = PaddingValues(12.dp)) {
+            item {
+                NavigationDrawerItem(label = { Text("All addresses") }, selected = selected == null,
+                    icon = { Icon(Icons.Default.AllInbox, null) }, onClick = { choosing = false; onAddress(null) })
+            }
+            items(state.accounts.filter { it.email.contains(query.trim(), true) || it.name.contains(query.trim(), true) }, key = { it.id }) { account ->
+                NavigationDrawerItem(label = { Text(account.email, maxLines = 1, overflow = TextOverflow.MiddleEllipsis) },
+                    selected = selected == account, icon = { Icon(Icons.Default.AlternateEmail, null) },
+                    onClick = { choosing = false; onAddress(account.id) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun MobileFolders(state: AppState, drafts: Boolean, select: (String) -> Unit) {
+    val current = if (drafts) "drafts" else state.folder
+    NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.navigationBarsPadding().height(64.dp), windowInsets = WindowInsets(0)) {
+        listOf(
+            Triple("inbox", "Inbox", Icons.Default.Inbox),
+            Triple("star", "Starred", Icons.Default.StarBorder),
+            Triple("sent", "Sent", Icons.AutoMirrored.Filled.Send),
+            Triple("drafts", "Drafts", Icons.Default.Drafts)
+        ).forEach { (folder, label, icon) ->
+            NavigationBarItem(selected = current == folder, onClick = { select(folder) },
+                colors = NavigationBarItemDefaults.colors(indicatorColor = MaterialTheme.colorScheme.primaryContainer),
+                icon = {
+                    BadgedBox(badge = {
+                        if (folder == "inbox" && state.inboxUnreadCount > 0) {
+                            Badge { Text(if (state.inboxUnreadCount > 99) "99+" else state.inboxUnreadCount.toString()) }
+                        }
+                    }) {
+                        Icon(if (folder == "star" && current == folder) Icons.Default.Star else icon, "Go to $label")
+                    }
+                })
         }
     }
 }

@@ -68,7 +68,8 @@ internal fun RecipientField(
     }
 
     ExposedDropdownMenuBox(expanded, onExpandedChange = { dismissed = !it }) {
-        OutlinedTextField(
+        androidx.compose.material3.TextField(
+            colors = composeFieldColors(),
             value = value,
             onValueChange = { next ->
                 editor = next
