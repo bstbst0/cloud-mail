@@ -62,3 +62,41 @@ fun CloudMailTheme(theme: String, textScale: Float, dynamicColor: Boolean = true
         content = content,
     )
 }
+
+private val avatarLightPalette = listOf(
+    Color(0xFFDCE8FF) to Color(0xFF173665),
+    Color(0xFFD7F0E3) to Color(0xFF134B36),
+    Color(0xFFFDE2D6) to Color(0xFF6B2B15),
+    Color(0xFFEDE0FF) to Color(0xFF3E206D),
+    Color(0xFFFFF0C8) to Color(0xFF5D4300),
+    Color(0xFFD6EEF6) to Color(0xFF0E4455),
+)
+
+private val avatarDarkPalette = listOf(
+    Color(0xFF244B82) to Color(0xFFDCE8FF),
+    Color(0xFF1D5440) to Color(0xFFC8F2DE),
+    Color(0xFF6E3520) to Color(0xFFFFDDD0),
+    Color(0xFF472C73) to Color(0xFFEBDCFF),
+    Color(0xFF5E4711) to Color(0xFFFFEBBE),
+    Color(0xFF1B4F5F) to Color(0xFFCFEFF8),
+)
+
+internal fun senderAvatarColors(seed: String, dark: Boolean): Pair<Color, Color> {
+    val palette = if (dark) avatarDarkPalette else avatarLightPalette
+    val index = ((seed.lowercase().hashCode() and 0x7fffffff) % palette.size)
+    return palette[index]
+}
+
+private val isoDatePrefix = Regex("""^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?""")
+
+@OptIn(kotlin.time.ExperimentalTime::class)
+internal fun formatMailListDate(receivedAt: String, todayIso: String = kotlin.time.Clock.System.now().toString().take(10)): String {
+    val match = isoDatePrefix.find(receivedAt.trim()) ?: return receivedAt.take(10)
+    val (year, month, day, hour, minute) = match.destructured
+    val date = "$year-$month-$day"
+    return when {
+        date == todayIso && hour.isNotEmpty() && minute.isNotEmpty() -> "$hour:$minute"
+        year == todayIso.take(4) -> "$month/$day"
+        else -> date
+    }
+}

@@ -859,4 +859,69 @@ class ViewModelTest {
         vm.logout(); runCurrent()
     }
 
+    @Test fun pushTokenRegistersOnceRetriesAfter404AndIgnoresUnsupportedServerError() = runTest {
+        var pushCalls = 0
+        var failWith404 = true
+        val client = HttpClient(testEngine { request ->
+            val path = request.url.encodedPath
+            when {
+                path.endsWith("push/fcm") -> {
+                    pushCalls++
+                    if (failWith404) return@testEngine respond("""{"code":404,"message":"Not found"}""", HttpStatusCode.NotFound, headersOf(HttpHeaders.ContentType, "application/json"))
+                    respond("""{"code":200,"message":"success","data":{"registered":true}}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+                }
+                path.endsWith("login") -> respond("""{"code":200,"data":${MailJson.encodeToString(Session("token", 1, "me@example.com", 4_000_000_000))}}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+                path.endsWith("sync") -> respond("""{"code":200,"data":${MailJson.encodeToString(SyncPage(emptyList(), listOf(Account(1, "me@example.com")), "cursor", false))}}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+                path.endsWith("logout") -> respond("""{"code":200,"data":null}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+                else -> error("Unexpected route: $path")
+            }
+        })
+        val pushPlatform = object : PlatformServices by TestPlatform(client) {
+            override val supportsPushNotifications = true
+            override suspend fun pushToken() = "fcm-device-token-test-abcdefghijklmnopqrstuvwxyz012345"
+        }
+        val vm = newViewModel(pushPlatform)
+        vm.login("https://cloud.test", "me@example.com", "password"); runCurrent()
+        assertNull(vm.state.value.error)
+        assertTrue(pushCalls >= 1)
+        assertTrue(vm.state.value.pushEnabled)
+        failWith404 = false
+        val beforeRetry = pushCalls
+        vm.refresh(); runCurrent()
+        assertEquals(beforeRetry + 1, pushCalls)
+        vm.refresh(); runCurrent()
+        assertEquals(beforeRetry + 1, pushCalls)
+        vm.logout(); runCurrent()
+    }
+
+    @Test fun openNotificationMessageSwitchesFolderAndAccountScopeToShowTarget() = runTest {
+        val accounts = listOf(Account(1, "one@example.com"), Account(2, "two@example.com"))
+        val target = Message(99, 2, "sender@example.com", "Sender", "Arrived mail", "Body", folder = "inbox", read = false)
+        val client = HttpClient(testEngine { request ->
+            val path = request.url.encodedPath
+            val data = when {
+                path.endsWith("login") -> MailJson.encodeToString(Session("token", 1, accounts.first().email, 4_000_000_000))
+                path.endsWith("sync") -> MailJson.encodeToString(SyncPage(listOf(target), accounts, "cursor", false))
+                path.endsWith("messages/99") -> MailJson.encodeToString(target.copy(read = true))
+                path.endsWith("actions") -> MailJson.encodeToString(ActionResult("op", target.copy(read = true)))
+                path.endsWith("logout") -> "null"
+                else -> error("Unexpected route: $path")
+            }
+            respond("""{"code":200,"data":$data}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        })
+        val vm = newViewModel(TestPlatform(client))
+        vm.login("https://cloud.test", accounts.first().email, "password"); runCurrent()
+        assertEquals(1, vm.state.value.inboxUnreadCount)
+        vm.setFolder("sent")
+        vm.setAccount(1)
+        runCurrent()
+        assertTrue(vm.openNotificationMessage(99))
+        runCurrent()
+        assertEquals("inbox", vm.state.value.folder)
+        assertNull(vm.state.value.selectedAccountId)
+        assertEquals(99L, vm.state.value.selected?.id)
+        assertFalse(vm.openNotificationMessage(999))
+        vm.logout(); runCurrent()
+    }
+
 }

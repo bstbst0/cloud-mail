@@ -503,6 +503,63 @@ class UiSmokeTest {
         waitUntil(timeoutMillis = 10_000) { vm.state.value.composer == null }
     }
 
+    @Test fun multipleAddressesCollapseByDefaultInNavigationAndSettings() =
+        runDesktopComposeUiTest(width = 1280, height = 900) {
+            val vm = MailViewModel(UiPlatform())
+            val manyAccounts = (1..12).map { Account(it.toLong(), "alias$it@example.com", "Alias $it") }
+            val state = mutableStateOf(
+                AppState(
+                    session = Session("fixture", 1, manyAccounts.first().email, 4_000_000_000),
+                    accounts = manyAccounts,
+                    messages = listOf(Message(1, 2, "sender@example.com", "Sender", "Multi-account mail", "Hello"))
+                )
+            )
+            setContent {
+                DisposableEffect(vm) { onDispose { vm.dispose() } }
+                MailWorkspace(state.value, vm)
+            }
+            onNodeWithText("YOUR ADDRESSES").assertIsDisplayed()
+            onNodeWithText("12").assertIsDisplayed()
+            onNodeWithText("alias12@example.com").assertDoesNotExist()
+            onNodeWithContentDescription("Expand addresses").assertIsDisplayed().performClick()
+            onNodeWithText("Filter addresses").assertIsDisplayed().performTextInput("alias12")
+            onNodeWithText("alias12@example.com").assertIsDisplayed().performClick()
+            onNodeWithContentDescription("Expand addresses").assertIsDisplayed()
+            onNodeWithText("Settings").performClick()
+            onNodeWithContentDescription("Expand sending addresses").assertIsDisplayed().performClick()
+            onNodeWithText("alias12@example.com").performScrollTo().assertIsDisplayed()
+        }
+
+    @Test fun detailHeaderExpandsAndKeepsReplyBarFixed() =
+        runDesktopComposeUiTest(width = 420, height = 780) {
+            val vm = MailViewModel(UiPlatform())
+            val message = Message(
+                10, 1, "sender@example.com", "Sender Name",
+                "A very long subject line to check that the compact reader header stays tidy on mobile screens",
+                text = (1..80).joinToString("\n") { "Paragraph line $it for checking scrolling." },
+                to = listOf("reader@example.com", "team@example.com"),
+                cc = listOf("copy@example.com"),
+                receivedAt = "2026-10-13T10:00:00Z"
+            )
+            val state = AppState(
+                session = Session("fixture", 1, "reader@example.com", 4_000_000_000),
+                accounts = listOf(Account(1, "reader@example.com")),
+                messages = listOf(message),
+                selected = message
+            )
+            setContent {
+                DisposableEffect(vm) { onDispose { vm.dispose() } }
+                MailWorkspace(state, vm)
+            }
+            onNodeWithText("Reply").assertIsDisplayed()
+            onNodeWithText("Forward").assertIsDisplayed()
+            onNodeWithText("Cc: copy@example.com").assertDoesNotExist()
+            onNodeWithContentDescription("Show details").assertIsDisplayed().performClick()
+            onNodeWithText("Cc: copy@example.com").assertIsDisplayed()
+            onNodeWithContentDescription("Hide details").assertIsDisplayed().performClick()
+            onNodeWithText("Cc: copy@example.com").assertDoesNotExist()
+        }
+
     private fun ComposeUiTest.screenshot(name: String) {
         val bitmap = onAllNodes(isRoot()).onLast().captureToImage().asSkiaBitmap()
         val encoded = Image.makeFromBitmap(bitmap).encodeToData() ?: error("Screenshot encoding failed")

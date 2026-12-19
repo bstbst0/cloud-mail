@@ -12,6 +12,7 @@ val allowLocalHttp = providers.gradleProperty("cloudMailAllowLocalHttp").map { i
 val testFramework = androidComponents.sdkComponents.sdkDirectory.map {
     it.file("platforms/android-35/optional/android.test.base.jar")
 }
+fun Map<*, *>.getConfigString(key: String): String = requireNotNull(this[key] as? String) { "Missing Firebase config field: $key" }
 fun quotedBuildString(value: String): String = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\""
 
 // Simulator entitlements belong in Mach-O sections, not the host macOS signature.
@@ -55,7 +56,7 @@ kotlin {
             implementation(libs.ktor.core); implementation(libs.serialization); implementation(libs.coroutines)
         }
         commonTest.dependencies { implementation(kotlin("test")); implementation(libs.coroutines.test); implementation(libs.ktor.mock) }
-        androidMain.dependencies { implementation(libs.androidx.core); implementation(libs.ktor.okhttp); implementation(libs.sqlite.android); implementation(libs.androidx.activity); implementation(libs.androidx.work) }
+        androidMain.dependencies { implementation(libs.androidx.core); implementation(libs.ktor.okhttp); implementation(libs.sqlite.android); implementation(libs.androidx.activity); implementation(libs.androidx.work); implementation(libs.firebase.messaging); implementation(libs.androidx.fragment) }
         val androidInstrumentedTest by getting {
             dependencies { compileOnly(files(testFramework)) }
         }
@@ -68,6 +69,26 @@ android {
     namespace = "com.cloudmail.app"
     buildFeatures { buildConfig = true }
     defaultConfig {
+        // Only a build explicitly configured with -PcloudMailFirebaseConfig initializes FCM.
+        val firebaseConfigPath = providers.gradleProperty("cloudMailFirebaseConfig").orNull
+        if (!firebaseConfigPath.isNullOrBlank()) {
+            val config = groovy.json.JsonSlurper().parse(file(firebaseConfigPath)) as Map<*, *>
+            val info = config["project_info"] as Map<*, *>
+            val client = (config["client"] as List<*>).single() as Map<*, *>
+            val app = client["client_info"] as Map<*, *>
+            val androidInfo = app["android_client_info"] as Map<*, *>
+            require(androidInfo["package_name"] == "com.cloudmail.app") {
+                "Firebase config package_name must be com.cloudmail.app"
+            }
+            val apiKey = (client["api_key"] as List<*>).first() as Map<*, *>
+            resValue("string", "google_app_id", app.getConfigString("mobilesdk_app_id"))
+            resValue("string", "google_api_key", apiKey.getConfigString("current_key"))
+            resValue("string", "gcm_defaultSenderId", info.getConfigString("project_number"))
+            resValue("string", "project_id", info.getConfigString("project_id"))
+            buildConfigField("boolean", "FCM_ENABLED", "true")
+        } else {
+            buildConfigField("boolean", "FCM_ENABLED", "false")
+        }
         buildConfigField("String", "DEFAULT_SERVER_URL", quotedBuildString(configuredServerUrl.get()))
         buildConfigField("boolean", "ALLOW_LOCAL_HTTP", "false")
         manifestPlaceholders["cloudMailLocalCleartext"] = "false"

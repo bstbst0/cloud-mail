@@ -3,6 +3,7 @@ import result from '../model/result';
 import appService from '../service/app-service';
 import userContext from '../security/user-context';
 import loginService from '../service/login-service';
+import pushService from '../service/push-service';
 import { bodyLimit } from 'hono/body-limit';
 app.use('/app/v1/*', bodyLimit({maxSize:30*1024*1024,onError:c=>c.json(result.fail('Request exceeds 30 MiB',413),413)}));
 const uid=c=>userContext.getUserId(c);
@@ -30,4 +31,10 @@ app.get('/app/v1/sessions',async c=>{
 app.delete('/app/v1/sessions/:id',async c=>{
  await c.env.db.prepare('DELETE FROM app_session WHERE user_id=? AND token=?').bind(uid(c),c.req.param('id')).run();
  return c.json(result.ok());
+});
+app.put('/app/v1/push/fcm',async c=>c.json(result.ok(await pushService.registerToken(c,uid(c),c.get('appSessionToken'),await c.req.json()))));
+app.delete('/app/v1/push/fcm',async c=>{
+ let body={};
+ try { body = await c.req.json(); } catch {}
+ return c.json(result.ok(await pushService.unregisterToken(c,uid(c),c.get('appSessionToken'),body)));
 });

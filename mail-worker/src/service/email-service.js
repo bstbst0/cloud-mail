@@ -22,6 +22,7 @@ import domainUtils from '../utils/domain-uitls';
 import account from "../entity/account";
 import { att } from '../entity/att';
 import telegramService from './telegram-service';
+import pushService from './push-service';
 
 const emailService = {
 
@@ -490,6 +491,7 @@ const emailService = {
 		//保存邮件
 		const receiveEmailList = emailDataList.filter(emailRow => emailRow.status === emailConst.status.RECEIVE || emailRow.status === emailConst.status.NOONE);
 
+		const notifyUserIds = new Set();
 		for (const emailData of receiveEmailList) {
 
 			const emailRow = await orm(c).insert(email).values(emailData).returning().get();
@@ -504,6 +506,20 @@ const emailService = {
 				await orm(c).insert(att).values(attValues).run();
 			}
 
+			if (emailData.status === emailConst.status.RECEIVE && emailRow.userId > 0) {
+				notifyUserIds.add(emailRow.userId);
+			}
+
+		}
+
+		if (notifyUserIds.size > 0) {
+			let executionCtx = null;
+			try { executionCtx = c.executionCtx; } catch {}
+			for (const recipientUserId of notifyUserIds) {
+				const pushTask = pushService.notifyNewMail(c, recipientUserId);
+				if (executionCtx?.waitUntil) executionCtx.waitUntil(pushTask);
+				else await pushTask;
+			}
 		}
 
 		const bouncedEmail = emailDataList.find(emailRow => emailRow.status === emailConst.status.BOUNCED);

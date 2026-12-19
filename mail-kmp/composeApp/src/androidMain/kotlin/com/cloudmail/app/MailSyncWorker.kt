@@ -14,54 +14,95 @@ import androidx.work.*
 import java.util.concurrent.TimeUnit
 
 class MailSyncWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
-    override suspend fun doWork(): Result {
-        if (AndroidRuntime.foreground) return Result.success()
-        val platform = AndroidPlatform(applicationContext)
-        val encodedSession = platform.secret("session") ?: return Result.success()
-        val session = encodedSession.let { runCatching { MailJson.decodeFromString<Session>(it) }.getOrNull() } ?: return Result.success()
-        val server = platform.secret("server") ?: return Result.success()
-        val store = MailStore(platform).apply { owner = "$server#${session.userId}" }
-        if (session.expiresAt <= System.currentTimeMillis() / 1000) { revokeSession(platform, encodedSession, store); return Result.success() }
-        val initial = store.cursor() == null
-        val client = platform.httpClient()
-        return try {
-            val api = ApiClient(client, server) { session.token }
-            val arrived = MailRepository(store, sessionIsValid = { platform.secret("session") == encodedSession }, api = { api }).sync()
-            if (!initial && platform.secret("session") == encodedSession) platform.notifyMail(arrived)
-            Result.success()
-        } catch (error: MailException) { if (error.code == 401) { revokeSession(platform, encodedSession, store); Result.success() } else if (runAttemptCount < 3) Result.retry() else Result.failure() }
-        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-        catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
-        finally { client.close() }
+    internal enum class SyncOutcome { Success, Retry, Failure }
+
+    override suspend fun doWork(): Result = when (syncOnce(applicationContext, skipIfForeground = true)) {
+        SyncOutcome.Success -> Result.success()
+        SyncOutcome.Retry -> if (runAttemptCount < 3) Result.retry() else Result.failure()
+        SyncOutcome.Failure -> Result.failure()
     }
-    private suspend fun revokeSession(platform: PlatformServices, encodedSession: String, store: MailStore) {
-        val removed = synchronized(AndroidRuntime.sessionLock) {
-            if (platform.secret("session") != encodedSession) false
-            else { platform.putSecret("session", null); true }
-        }
-        if (removed) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-            val revokedOwner = store.owner
-            MailRepository(store) { error("Session ended") }.clearOwnerIf(revokedOwner) {
-                val current = platform.secret("session")
-                current == null || runCatching {
-                    val session = MailJson.decodeFromString<Session>(current)
-                    "${platform.secret("server")}#${session.userId}" != revokedOwner
-                }.getOrDefault(false)
+
+    companion object {
+        internal suspend fun syncOnce(context: Context, skipIfForeground: Boolean = true): SyncOutcome {
+            if (skipIfForeground && AndroidRuntime.foreground) return SyncOutcome.Success
+            val platform = AndroidPlatform(context)
+            val encodedSession = platform.secret("session") ?: return SyncOutcome.Success
+            val session = encodedSession.let { runCatching { MailJson.decodeFromString<Session>(it) }.getOrNull() } ?: return SyncOutcome.Success
+            val server = platform.secret("server") ?: return SyncOutcome.Success
+            val store = MailStore(platform).apply { owner = "$server#${session.userId}" }
+            if (session.expiresAt <= System.currentTimeMillis() / 1000) {
+                revokeSession(platform, encodedSession, store)
+                return SyncOutcome.Success
+            }
+            val initial = store.cursor() == null
+            val client = platform.httpClient()
+            return try {
+                val api = ApiClient(client, server) { session.token }
+                val arrived = MailRepository(store, sessionIsValid = { platform.secret("session") == encodedSession }, api = { api }).sync()
+                if (!initial && platform.secret("session") == encodedSession) platform.notifyMail(arrived)
+                if (platform.secret("session") == encodedSession) {
+                    AndroidPush.syncTokenIfNeeded(context, platform, api, store.owner)
+                }
+                SyncOutcome.Success
+            } catch (error: MailException) {
+                if (error.code == 401) {
+                    revokeSession(platform, encodedSession, store)
+                    SyncOutcome.Success
+                } else {
+                    SyncOutcome.Retry
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                SyncOutcome.Retry
+            } finally {
+                client.close()
             }
         }
-    }
-    companion object {
+
+        private suspend fun revokeSession(platform: PlatformServices, encodedSession: String, store: MailStore) {
+            val removed = synchronized(AndroidRuntime.sessionLock) {
+                if (platform.secret("session") != encodedSession) false
+                else { platform.putSecret("session", null); true }
+            }
+            if (removed) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                val revokedOwner = store.owner
+                MailRepository(store) { error("Session ended") }.clearOwnerIf(revokedOwner) {
+                    val current = platform.secret("session")
+                    current == null || runCatching {
+                        val session = MailJson.decodeFromString<Session>(current)
+                        "${platform.secret("server")}#${session.userId}" != revokedOwner
+                    }.getOrDefault(false)
+                }
+            }
+        }
+
         fun schedule(context: Context, intervalMinutes: Long = 15) {
             val task = PeriodicWorkRequestBuilder<MailSyncWorker>(intervalMinutes.coerceAtLeast(15), TimeUnit.MINUTES)
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).setRequiresBatteryNotLow(true).build())
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork("mail-sync", ExistingPeriodicWorkPolicy.UPDATE, task)
         }
-        fun cancel(context: Context) = WorkManager.getInstance(context).cancelUniqueWork("mail-sync")
+
+        fun enqueueImmediate(context: Context) {
+            val task = OneTimeWorkRequestBuilder<MailSyncWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
+            WorkManager.getInstance(context).enqueueUniqueWork("mail-sync-now", ExistingWorkPolicy.REPLACE, task)
+        }
+
+        fun cancel(context: Context) {
+            val work = WorkManager.getInstance(context)
+            work.cancelUniqueWork("mail-sync")
+            work.cancelUniqueWork("mail-sync-now")
+        }
     }
 }
+
 internal object MailNotifications {
     @Synchronized fun show(context: Context, platform: PlatformServices, messages: List<Message>) {
+        if (messages.isEmpty()) return
         synchronized(AndroidRuntime.sessionLock) {
             if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
             val session = platform.secret("session")?.let { MailJson.decodeFromString<Session>(it) } ?: return
@@ -71,6 +112,14 @@ internal object MailNotifications {
             val seen = platform.secret(key)?.split(',')?.toMutableSet() ?: mutableSetOf()
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(NotificationChannel("mail", "New mail", NotificationManager.IMPORTANCE_DEFAULT).apply { description = "New mail in your Cloud Mail addresses" })
+            if (!manager.areNotificationsEnabled() || manager.getNotificationChannel("mail")?.importance == NotificationManager.IMPORTANCE_NONE) return
+            val publicVersion = NotificationCompat.Builder(context, "mail")
+                .setSmallIcon(com.cloudmail.app.R.drawable.ic_notification)
+                .setContentTitle("Cloud Mail")
+                .setContentText("New message")
+                .setCategory(NotificationCompat.CATEGORY_EMAIL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .build()
             for (message in messages.filter { !it.read && !it.deleted && it.id.toString() !in seen }) {
                 val notificationId = "$owner#${message.id}".hashCode()
                 val intent = Intent(context, NotificationRouteActivity::class.java)
@@ -80,7 +129,9 @@ internal object MailNotifications {
                 // Hide message content on the lock screen; never include body text in notifications.
                 manager.notify(notificationId, NotificationCompat.Builder(context, "mail").setSmallIcon(com.cloudmail.app.R.drawable.ic_notification)
                     .setContentTitle(message.fromName.ifBlank { message.fromAddress }).setContentText(message.subject.ifBlank { "New message" })
-                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setContentIntent(pending).setAutoCancel(true).build())
+                    .setCategory(NotificationCompat.CATEGORY_EMAIL).setPriority(NotificationCompat.PRIORITY_DEFAULT).setOnlyAlertOnce(true)
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(publicVersion)
+                    .setContentIntent(pending).setAutoCancel(true).build())
                 seen += message.id.toString()
             }
             platform.putSecret(key, seen.toList().takeLast(1000).joinToString(","))

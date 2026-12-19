@@ -132,6 +132,7 @@ app.use('*', async (c, next) => {
   const session = await c.env.db.prepare('SELECT s.user_id,u.email,u.type,u.is_del,u.status FROM app_session s JOIN user u ON u.user_id=s.user_id WHERE s.token=? AND s.user_id=? AND s.expires_at>?').bind(token,userId,Math.floor(Date.now()/1000)).first();
   if (!session || session.is_del || session.status) throw new BizError(t('authExpired'),401);
   c.set('user',{userId:session.user_id,email:session.email,type:session.type});
+  c.set('appSessionToken', token);
   // Apply the same legacy role gates when app sessions call existing routes.
   await checkPermissions(c, path, c.get('user'));
   return next();

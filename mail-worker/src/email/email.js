@@ -10,6 +10,7 @@ import emailUtils from '../utils/email-utils';
 import roleService from '../service/role-service';
 import userService from '../service/user-service';
 import telegramService from '../service/telegram-service';
+import pushService from '../service/push-service';
 
 export async function email(message, env, ctx) {
 
@@ -122,6 +123,12 @@ export async function email(message, env, ctx) {
 		}
 
 		emailRow = await emailService.completeReceive({ env }, account ? emailConst.status.RECEIVE : emailConst.status.NOONE, emailRow.emailId);
+
+		if (account && emailRow?.userId > 0) {
+			const pushTask = pushService.notifyNewMail({ env }, emailRow.userId);
+			if (ctx?.waitUntil) ctx.waitUntil(pushTask);
+			else await pushTask;
+		}
 
 
 		if (ruleType === settingConst.ruleType.RULE) {

@@ -16,6 +16,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cloudmail.app.*
 import kotlin.math.roundToInt
@@ -102,13 +103,37 @@ private fun MailSettings(state: AppState, vm: MailViewModel) {
     SettingsSection("Sending") {
         Text("Default sending address", style = MaterialTheme.typography.bodyMedium)
         val defaultId = state.defaultAccountId ?: state.accounts.firstOrNull()?.id
-        state.accounts.forEach { account ->
-            val selected = defaultId == account.id
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(
-                selected = selected, role = Role.RadioButton, onClick = { vm.setDefaultAccount(account.id) }
-            ), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(selected, onClick = null)
-                Text(account.email, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        if (state.accounts.size <= 3) {
+            state.accounts.forEach { account ->
+                val selected = defaultId == account.id
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(
+                    selected = selected, role = Role.RadioButton, onClick = { vm.setDefaultAccount(account.id) }
+                ), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected, onClick = null)
+                    Text(account.email, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        } else {
+            var senderExpanded by remember(state.session?.userId) { mutableStateOf(false) }
+            val currentDefault = state.accounts.firstOrNull { it.id == defaultId }?.email ?: "Choose an address"
+            OutlinedButton(onClick = { senderExpanded = !senderExpanded }, modifier = Modifier.fillMaxWidth()) {
+                Text(currentDefault, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                Icon(if (senderExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    if (senderExpanded) "Collapse sending addresses" else "Expand sending addresses")
+            }
+            if (senderExpanded) {
+                Column(Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
+                    state.accounts.forEach { account ->
+                        val selected = defaultId == account.id
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(
+                            selected = selected, role = Role.RadioButton,
+                            onClick = { vm.setDefaultAccount(account.id); senderExpanded = false }
+                        ), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected, onClick = null)
+                            Text(account.email, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                        }
+                    }
+                }
             }
         }
     }
@@ -135,7 +160,12 @@ private fun AccountSettings(state: AppState, vm: MailViewModel, onLogout: () -> 
         state.draftSyncError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Text("Background interval", style = MaterialTheme.typography.bodyMedium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf(15, 30, 60).forEach { minutes -> FilterChip(selected = state.syncMinutes == minutes, onClick = { vm.updateSyncSettings(minutes) }, label = { Text("$minutes min") }) } }
-        Text("Background timing follows system battery and network limits. Pull updates immediately with Sync now.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            if (state.pushEnabled) "Instant push wake-up active · periodic fallback sync every ${state.syncMinutes} min."
+            else "Background timing follows system battery and network limits. Pull updates immediately with Sync now.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
         OutlinedButton(onClick = vm::refresh, enabled = !state.loading) { Icon(Icons.Default.Sync, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Sync now") }
     }
     SettingsSection("Server & account") {

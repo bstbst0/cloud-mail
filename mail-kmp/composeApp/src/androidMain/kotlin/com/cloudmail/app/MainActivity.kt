@@ -46,22 +46,43 @@ class MainActivity : ComponentActivity() {
                     if (!prefs.getBoolean("asked", false)) { prefs.edit().putBoolean("asked", true).apply(); notifications.launch(Manifest.permission.POST_NOTIFICATIONS) }
                 }
             }
-            LaunchedEffect(notification, state.session, state.serverUrl, state.messages) {
+            var waitedForSync by remember(notification) { mutableStateOf(false) }
+            LaunchedEffect(notification, state.session, state.serverUrl, state.messages, state.loading) {
                 val target = notification ?: return@LaunchedEffect
+                if (state.loading) waitedForSync = true
                 // Mail can finish loading after logout or a switch to a different server.
                 val current = mail.state.value
-                if (target.matches(current)) {
-                    val message = current.messages.find { it.id == target.id } ?: return@LaunchedEffect
-                    mail.select(message)
+                if (!target.matches(current)) {
+                    if (current.session != null) notification = null
+                    return@LaunchedEffect
                 }
-                notification = null
+                if (mail.openNotificationMessage(target.id)) {
+                    notification = null
+                } else if (!current.loading && waitedForSync) {
+                    notification = null
+                }
             }
             BackHandler(enabled = state.composer != null || state.selected != null) { if (state.composer != null) mail.closeComposer() else mail.select(null) }
             App(mail)
         }
     }
-    override fun onStart() { super.onStart(); AndroidRuntime.foreground = true }
-    override fun onStop() { AndroidRuntime.foreground = false; super.onStop() }
+    private var stoppedAt: Long? = null
+    override fun onStart() {
+        super.onStart()
+        AndroidRuntime.foreground = true
+        AndroidRuntime.onPushWakeUp = { runOnUiThread { mail.refresh() } }
+        AndroidRuntime.onPushTokenRotated = { runOnUiThread { mail.refreshPushRegistration(force = true) } }
+        val lastStop = stoppedAt ?: return
+        stoppedAt = null
+        if (!mail.state.value.loading && android.os.SystemClock.elapsedRealtime() - lastStop >= 30_000L) mail.refresh()
+    }
+    override fun onStop() {
+        AndroidRuntime.onPushWakeUp = null
+        AndroidRuntime.onPushTokenRotated = null
+        stoppedAt = android.os.SystemClock.elapsedRealtime()
+        AndroidRuntime.foreground = false
+        super.onStop()
+    }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

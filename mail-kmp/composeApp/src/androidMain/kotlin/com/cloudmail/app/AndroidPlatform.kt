@@ -29,6 +29,8 @@ class CloudMailApplication : Application() {
 internal object AndroidRuntime {
     lateinit var context: Context
     @Volatile var foreground = false
+    @Volatile var onPushWakeUp: (() -> Unit)? = null
+    @Volatile var onPushTokenRotated: (() -> Unit)? = null
     /** Serializes logout with temporary file creation and external URI handoff. */
     val sessionLock = Any()
 }
@@ -36,6 +38,8 @@ internal object AndroidRuntime {
 /** AES-GCM key never leaves Android Keystore. Neither session nor cached mail is plaintext. */
 class AndroidPlatform(private val context: Context = AndroidRuntime.context) : PlatformServices {
     override val persistentSecureStorage = true
+    override val supportsPushNotifications: Boolean get() = AndroidPush.isConfigured(context)
+    override suspend fun pushToken(): String? = AndroidPush.currentToken(context)
     override val defaultServerUrl = BuildConfig.DEFAULT_SERVER_URL
     override val allowLocalHttp = BuildConfig.DEBUG && BuildConfig.ALLOW_LOCAL_HTTP
     private val preferences = context.getSharedPreferences("encrypted-vault", Context.MODE_PRIVATE)
@@ -56,7 +60,13 @@ class AndroidPlatform(private val context: Context = AndroidRuntime.context) : P
     override fun putSecret(key: String, value: String?) = synchronized(AndroidRuntime.sessionLock) {
         if (key == "session" && value == null) {
             val old = secret("session")?.let { runCatching { MailJson.decodeFromString<Session>(it) }.getOrNull() }
-            if (old != null) preferences.edit().remove("notified-${secret("server")}#${old.userId}").commit()
+            val editor = preferences.edit()
+            if (old != null) {
+                val owner = "${secret("server")}#${old.userId}"
+                editor.remove("notified-$owner").remove("push-reg-$owner")
+            }
+            preferences.all.keys.filter { it.startsWith("push-reg-") }.forEach { editor.remove(it) }
+            editor.commit()
         }
         check(preferences.edit().apply { if (value == null) remove(key) else putString(key, Base64.encodeToString(encrypt(value.encodeToByteArray()), Base64.NO_WRAP)) }.commit()) { "Unable to save secure credentials." }
         if (key == "session") {

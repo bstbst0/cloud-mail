@@ -18,6 +18,7 @@ class MailException(
 ) : Exception(message)
 @Serializable private data class Envelope<T>(val code: Int, val message: String = "", val data: T? = null)
 @Serializable private data class LoginRequest(val email: String, val password: String)
+@Serializable private data class PushTokenRequest(val token: String)
 @Serializable data class MessagePage(val messages: List<Message>, val next: String? = null)
 
 class ApiClient(val client: HttpClient, private val server: String, private val token: () -> String?) {
@@ -63,6 +64,13 @@ class ApiClient(val client: HttpClient, private val server: String, private val 
     }
     suspend fun login(email: String, password: String) = request<Session>(HttpMethod.Post, "login", MailJson.encodeToString(LoginRequest(email, password)))
     suspend fun logout() { request<kotlinx.serialization.json.JsonElement>(HttpMethod.Delete, "logout", allowEmpty = true) }
+    suspend fun registerPushToken(token: String) {
+        request<kotlinx.serialization.json.JsonElement>(HttpMethod.Put, "push/fcm", MailJson.encodeToString(PushTokenRequest(token)), allowEmpty = true)
+    }
+    suspend fun unregisterPushToken(token: String? = null) {
+        val body = token?.let { MailJson.encodeToString(PushTokenRequest(it)) } ?: "{}"
+        request<kotlinx.serialization.json.JsonElement>(HttpMethod.Delete, "push/fcm", body, allowEmpty = true)
+    }
     suspend fun sync(cursor: String?) = request<SyncPage>(HttpMethod.Get, "sync?limit=5&batch=90" + (cursor?.let { "&cursor=${it.encodeURLParameter()}" } ?: ""))
     suspend fun message(id: Long) = request<Message>(HttpMethod.Get, "messages/$id")
     suspend fun action(action: PendingAction) = request<ActionResult>(HttpMethod.Post, "actions", MailJson.encodeToString(action))

@@ -32,6 +32,8 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
     private var draftSyncJob: Job? = null
     private var draftTimer: Job? = null
     private var draftSyncRequested = false
+    private var registeredPushToken: String? = null
+    private var pushRegistrationJob: Job? = null
     // Capture IDs once on a restored session. A refresh during an active check must not start a second one.
     private var restoredSends: List<String>? = emptyList()
     init {
@@ -61,6 +63,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         draftSync = DraftSync(store, client, platform::randomId) { _state.value.composer?.id }
         draftSyncRequested = false
         startPolling()
+        refreshPushRegistration()
     }
     private fun startPolling() {
         syncJob?.cancel()
@@ -91,6 +94,9 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
             !it.deleted && it.accountId in allowed &&
                 (address == null || it.accountId == address) && it.inFolder(snapshot.folder)
         }.sortedWith(compareByDescending<Message> { it.receivedAt }.thenByDescending { it.id })
+        val inboxUnreadCount = cached.values.count {
+            !it.deleted && it.accountId in allowed && it.folder == "inbox" && !it.read
+        }
         val drafts = store.drafts().filter { it.accountId in allowed }
         val links = store.draftLinks().filter { it.accountId in allowed }
         val linkedIds = links.map { it.localId }.toSet()
@@ -131,7 +137,8 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 theme = settings.theme, textScale = settings.textScale, remoteImages = settings.remoteImages,
                 defaultAccountId = settings.defaultAccountId?.takeIf { it in allowed }, gestureRead = settings.gestureRead,
                 gestureDelete = settings.gestureDelete, syncMinutes = settings.syncMinutes,
-                dynamicColor = settings.dynamicColor, preferHtml = settings.preferHtml
+                dynamicColor = settings.dynamicColor, preferHtml = settings.preferHtml,
+                inboxUnreadCount = inboxUnreadCount, pushEnabled = platform.supportsPushNotifications
             )
         }
     }
@@ -190,6 +197,7 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                     publishCacheNow()
                     if (!initial) platform.notifyMail(arrived)
                     _state.update { it.copy(loading = false, offline = false) }
+                    if (registeredPushToken == null) refreshPushRegistration()
                     resumeDeliveryChecks()
                     syncDraftsNow()
                 } catch (error: Throwable) {
@@ -201,6 +209,58 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
                 }
             } while (refreshRequested && isActive)
         }
+    }
+    fun refreshPushRegistration(force: Boolean = false) {
+        if (!platform.supportsPushNotifications) return
+        val client = api ?: return
+        val session = _state.value.session ?: return
+        if (pushRegistrationJob?.isActive == true && !force) return
+        if (force) pushRegistrationJob?.cancel()
+        val generation = authenticationGeneration
+        pushRegistrationJob = sessionScope.launch {
+            try {
+                val token = platform.pushToken()?.takeIf { it.isNotBlank() } ?: return@launch
+                currentCoroutineContext().ensureActive()
+                if (generation != authenticationGeneration || _state.value.session?.userId != session.userId) return@launch
+                if (!force && token == registeredPushToken) return@launch
+                client.registerPushToken(token)
+                currentCoroutineContext().ensureActive()
+                if (generation == authenticationGeneration && _state.value.session?.userId == session.userId) {
+                    registeredPushToken = token
+                }
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                if (error is MailException && error.code == 401) {
+                    report(error, preserveBusy = true)
+                }
+            }
+        }
+    }
+    fun openNotificationMessage(messageId: Long): Boolean {
+        val current = _state.value
+        if (current.session == null) return false
+        val cached = runCatching { store.message(messageId) }.getOrNull() ?: return false
+        if (cached.deleted || current.accounts.none { it.id == cached.accountId }) return false
+        val needFolder = current.folder != cached.folder && !(current.folder == "star" && cached.starred)
+        val needAccount = current.selectedAccountId != null && current.selectedAccountId != cached.accountId
+        if (needFolder || needAccount || current.search != null) {
+            searchGeneration++
+            searchJob?.cancel()
+            _state.update {
+                it.copy(
+                    folder = if (needFolder) cached.folder else it.folder,
+                    selectedAccountId = if (needAccount) null else it.selectedAccountId,
+                    search = null,
+                    query = "",
+                    searching = false,
+                    nextSearchPage = null,
+                    searchProblem = null
+                )
+            }
+            publishCache()
+        }
+        select(cached)
+        return true
     }
     fun clearError() { _state.update { it.copy(error = null) } }
 
@@ -727,7 +787,8 @@ class MailViewModel(private val platform: PlatformServices = createPlatformServi
         val generation = ++authenticationGeneration
         // Invalidate background credentials before waiting for in-flight cache work.
         platform.putSecret("session", null)
-        loginJob?.cancel(); sessionJob.cancel(); searchJob?.cancel(); syncJob?.cancel(); refreshJob?.cancel(); cacheJob?.cancel(); searchGeneration++
+        loginJob?.cancel(); pushRegistrationJob?.cancel(); sessionJob.cancel(); searchJob?.cancel(); syncJob?.cancel(); refreshJob?.cancel(); cacheJob?.cancel(); searchGeneration++
+        registeredPushToken = null
         // Keep the old partition fixed until cancelled background SQL completes.
         // The next login joins that session job before changing the owner.
         store.invalidate(); api = null

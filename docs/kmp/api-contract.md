@@ -34,6 +34,8 @@ All properties present, non-null, arrays default empty. `inlineAttachments` meta
 | GET `/send/:operationId` | none | same send status |
 | POST `/send/release` | `{operationId}` | recorded status or an atomic reservation of the missing ID as `failed` |
 | GET `/attachments/:id` | none | binary, authenticated owner check, safe attachment disposition |
+| PUT `/push/fcm` | `{token}` | `{registered:true}`; binds Android FCM token to current native `app_session` |
+| DELETE `/push/fcm` | `{token?}` | `{registered:false}`; unbinds current session's FCM token(s) |
 
 `operationId` is a random UUID (8–128 ASCII letters/digits/_/- accepted). Actions kind `read`, `star`, `delete`; explicit boolean value required. `delete=false` restores soft-deleted mail (Undo). Reusing ID with a different action/send payload returns 409. Actions are transactionally idempotent; replay returns current authoritative message. Non-idempotent legacy send is never auto-retried.
 
@@ -46,6 +48,8 @@ After a remembered session first refreshes successfully, the client checks resto
 Native replies use the address that owns the original message. A mismatched `accountId` and `replyToId` returns 400 before reserving a send operation. A forward uses a new message with a local link to its source and a fixed sender. Its encrypted draft keeps the list of outstanding downloads until every file is ready or the user explicitly omits the original files.
 
 Optional [cross-device drafts](draft-sync.md) use an active version index, single-record GET, conditional PUT and a conditional DELETE before sending. Apply migration 0002 before enabling those routes. The sender and original reply account must match for both drafts and delivery.
+
+Optional Android FCM wake-up requires migration `mail-worker/migrations/0003_app_push.sql` and Worker secret `FCM_SERVICE_ACCOUNT`. `PUT/DELETE /push/fcm` require a native `app-v1` session (legacy Web JWTs return 403), validate token characters/length (20–512), rate-limit registrations (60/300s per user), and atomically clean up tokens on logout, session revocation, password change, ban or deletion via SQLite triggers. Push payloads contain only `{ "type": "new_mail" }` with high Android priority and never include sender, subject, body or credentials. Unregistered FCM tokens are automatically removed on `404` / `UNREGISTERED` responses.
 
 ## Search semantics
 

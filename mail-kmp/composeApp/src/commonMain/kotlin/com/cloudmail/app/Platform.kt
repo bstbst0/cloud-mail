@@ -10,6 +10,8 @@ interface PlatformServices {
     val defaultServerUrl: String get() = ""
     val allowLocalHttp: Boolean get() = false
     val persistentSecureStorage: Boolean
+    val supportsPushNotifications: Boolean get() = false
+    suspend fun pushToken(): String? = null
     fun httpClient(): HttpClient
     fun databaseDriver(): SqlDriver
     fun secret(key: String): String?

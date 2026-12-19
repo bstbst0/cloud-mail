@@ -47,5 +47,6 @@ data class AppState(
     val theme: String = "system", val textScale: Float = 1f, val remoteImages: Boolean = false,
     val selectedAccountId: Long? = null, val defaultAccountId: Long? = null,
     val gestureRead: String = "read", val gestureDelete: String = "delete", val syncMinutes: Int = 15,
-    val preferHtml: Boolean = true, val attachmentId: Long? = null, val attachmentProgress: Float? = null, val secureStorage: Boolean = true, val dynamicColor: Boolean = true
+    val preferHtml: Boolean = true, val attachmentId: Long? = null, val attachmentProgress: Float? = null, val secureStorage: Boolean = true, val dynamicColor: Boolean = true,
+    val inboxUnreadCount: Int = 0, val pushEnabled: Boolean = false
 )

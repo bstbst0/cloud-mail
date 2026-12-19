@@ -39,7 +39,7 @@ import platform.darwin.NSObject
     }, update = { view ->
         val images = if (loadImages) "data: https:" else "data:"
         val csp = "default-src 'none'; script-src 'none'; img-src $images; style-src 'unsafe-inline'; font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; media-src 'none'"
-        val content = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"$csp\"><style>body{font-family:-apple-system,sans-serif;overflow-wrap:anywhere;margin:8px;color:$foreground;background-color:$background}a{color:$link}img{max-width:100%;height:auto}table{max-width:100%}</style></head><body>$html</body></html>"
+        val content = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"$csp\"><style>html,body{height:auto!important;max-height:none!important;overflow-y:visible!important}pre{white-space:pre-wrap;overflow-wrap:anywhere}body{font-family:-apple-system,sans-serif;overflow-wrap:anywhere;margin:8px;color:$foreground;background-color:$background}a{color:$link}img{max-width:100%;height:auto}table{max-width:100%}</style></head><body>$html</body></html>"
         if (content != previous) { previous = content; view.loadHTMLString(content, baseURL = null) }
     }, onRelease = { it.stopLoading(); it.navigationDelegate = null; it.loadHTMLString("", baseURL = null) })
 }

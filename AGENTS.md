@@ -35,3 +35,6 @@
 - 新寄信必須先持久化 operation ID，未知結果先查詢相同 operation，不可盲目重試或產生新 ID；離線 queue 必須依持久化 sequence 重放。
 - 所有郵件、草稿、操作與 cursor 在寫入 client cache 前加密；登出需取消與隔離背景工作、撤銷 session、清除本機敏感資料。診斷不可含 Token、密碼或郵件正文。
 - 不操作正式 DNS/MX、D1/R2、Secrets、部署或對外測試寄信；測試只用隔離 fixture。部署與 migration 流程參閱 `docs/kmp/backend-migration.md` 與 release checklist。
+- 選用 Android FCM 推播：後端需套用 `mail-worker/migrations/0003_app_push.sql`（新增 `app_push_token` 與 session/user 撤銷刪除觸發器）並設定 Worker secret `FCM_SERVICE_ACCOUNT`；未設定時不查詢資料表也不發送外部請求。原生路由 `PUT/DELETE /api/app/v1/push/fcm` 僅接受 `app-v1` 工作階段，推播僅送純資料 `{type:"new_mail"}` 喚醒訊號。Android 建置可傳入 `-PcloudMailFirebaseConfig=<google-services.json>`（相對於 `mail-kmp/composeApp`）啟用 `FCM_ENABLED=true`，否則預設停用且維持 CI 相容。
+- Android 依賴注意：`firebase-messaging:24.1.2` 會間接帶入舊版 `androidx.fragment:1.1.0` 導致 `lintDebug` 報 `InvalidFragmentVersionForActivityResult`，已在 `libs.versions.toml` 與 `composeApp/build.gradle.kts` 顯式釘選 `androidx.fragment:1.3.6` 並更新 `verification-metadata.xml`；變更依賴時維持 strict verification。
+- Windows PowerShell 本地 `mail-worker` 測試建議設定 `$env:XDG_CONFIG_HOME = $env:TEMP` 以避免 Wrangler log 目錄 `EPERM`。

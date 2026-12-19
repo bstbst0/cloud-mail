@@ -21,10 +21,13 @@ import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.ReplyAll
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material.icons.filled.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalDensity
@@ -214,13 +217,12 @@ internal fun MailWorkspace(state: AppState, vm: MailViewModel) {
                     Column(Modifier.weight(1f).fillMaxHeight()) {
                         if (state.offline) StatusBanner("Offline · Your saved mail is available. Changes will sync when connected.", false, vm::refresh)
                         state.error?.let { StatusBanner(it, true, { if (showSearch) search() else vm.refresh() }, vm::clearError) }
-                        if (state.loading || state.searching) {
-                            if (state.searching || state.messages.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
-                            if (state.loading) Text(
-                                "Syncing mail · ${state.syncProcessed} updates saved",
-                                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary
-                            )
+                        Box(Modifier.fillMaxWidth().height(4.dp)) {
+                            if (state.loading || state.searching) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
+                        if (state.loading && state.messages.isEmpty() && state.selected == null && !settings && !showDrafts) {
+                            Text(if (state.syncProcessed > 0) "Syncing mail · ${state.syncProcessed} updates saved" else "Checking for mail…",
+                                Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall)
                         }
                         if (showSearch && (split || state.selected == null)) {
                             MailSearchBar(state, searchInput, ::closeSearch, ::search)
@@ -269,19 +271,76 @@ private fun NavigationPanel(state: AppState, showDrafts: Boolean, showSettings: 
         }
         FilledTonalButton(onCompose, Modifier.fillMaxWidth().padding(bottom = 16.dp).heightIn(min = 48.dp), enabled = state.accounts.isNotEmpty()) { Icon(Icons.Default.Edit, null); Spacer(Modifier.width(10.dp)); Text("Compose") }
         listOf(Triple("inbox", "Inbox", Icons.Default.Inbox), Triple("sent", "Sent", Icons.AutoMirrored.Filled.Send), Triple("star", "Starred", Icons.Default.Star)).forEach { (folder, label, icon) ->
-            NavigationDrawerItem(label = { Text(label) }, selected = state.folder == folder && !showDrafts && !showSettings, onClick = { onFolder(folder) }, icon = { Icon(icon, null) }, modifier = Modifier.heightIn(min = 48.dp))
+            val unreadBadge = if (folder == "inbox" && state.inboxUnreadCount > 0) state.inboxUnreadCount else 0
+            NavigationDrawerItem(
+                label = { Text(label) },
+                selected = state.folder == folder && !showDrafts && !showSettings,
+                onClick = { onFolder(folder) },
+                icon = { Icon(icon, null) },
+                badge = { if (unreadBadge > 0) Text(if (unreadBadge > 99) "99+" else unreadBadge.toString()) },
+                modifier = Modifier.heightIn(min = 48.dp)
+            )
         }
         val draftCount = state.visibleDrafts().size
         NavigationDrawerItem(label = { Text("Drafts") }, selected = showDrafts, onClick = onDrafts, icon = { Icon(Icons.Default.Drafts, null) }, badge = { if (draftCount > 0) Text(draftCount.toString()) })
-        HorizontalDivider(Modifier.padding(vertical = 16.dp))
-        Text("YOUR ADDRESSES", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        TextButton(onClick = { onAccount(null) }, modifier = Modifier.fillMaxWidth()) { Text("All addresses", Modifier.weight(1f)); if (state.selectedAccountId == null) Icon(Icons.Default.Check, "Selected", Modifier.size(16.dp)) }
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            state.accounts.forEach { account ->
-                TextButton(onClick = { onAccount(account.id) }, modifier = Modifier.fillMaxWidth()) {
-                    Text(account.email, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+        if (state.accounts.isNotEmpty()) {
+            HorizontalDivider(Modifier.padding(vertical = 16.dp))
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("YOUR ADDRESSES", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (state.accounts.size > 1) {
+                    Text(state.accounts.size.toString(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (state.accounts.size == 1) {
+                val single = state.accounts.first()
+                TextButton(onClick = { onAccount(single.id) }, modifier = Modifier.fillMaxWidth()) {
+                    Text(single.email, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                         style = MaterialTheme.typography.bodySmall)
-                    if (state.selectedAccountId == account.id) Icon(Icons.Default.Check, "Selected", Modifier.size(16.dp))
+                    if (state.selectedAccountId == single.id) Icon(Icons.Default.Check, "Selected", Modifier.size(16.dp))
+                }
+            } else {
+                var expanded by rememberSaveable(state.session?.userId) { mutableStateOf(false) }
+                var addressFilter by remember(expanded) { mutableStateOf("") }
+                val selected = state.accounts.firstOrNull { it.id == state.selectedAccountId }
+                TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text(selected?.email ?: "All addresses", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                        style = MaterialTheme.typography.bodySmall)
+                    Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        if (expanded) "Collapse addresses" else "Expand addresses", Modifier.size(20.dp))
+                }
+                if (expanded) {
+                    fun choose(id: Long?) { expanded = false; onAccount(id) }
+                    val query = addressFilter.trim()
+                    val filtered = remember(state.accounts, query) {
+                        if (query.isEmpty()) state.accounts
+                        else state.accounts.filter { it.email.contains(query, ignoreCase = true) || it.name.contains(query, ignoreCase = true) }
+                    }
+                    if (state.accounts.size > 6) {
+                        OutlinedTextField(
+                            value = addressFilter,
+                            onValueChange = { addressFilter = it },
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                            placeholder = { Text("Filter addresses", style = MaterialTheme.typography.bodySmall) },
+                            singleLine = true
+                        )
+                    }
+                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp)) {
+                        if (query.isEmpty()) {
+                            item(key = "all") {
+                                TextButton(onClick = { choose(null) }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("All addresses", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                    if (selected == null) Icon(Icons.Default.Check, "Selected", Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                        items(filtered, key = { it.id }) { account ->
+                            TextButton(onClick = { choose(account.id) }, modifier = Modifier.fillMaxWidth()) {
+                                Text(account.email, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                                    style = MaterialTheme.typography.bodySmall)
+                                if (selected?.id == account.id) Icon(Icons.Default.Check, "Selected", Modifier.size(18.dp))
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -358,6 +417,35 @@ private fun ListHeader(state: AppState, vm: MailViewModel, list: LazyListState, 
 
 @Composable
 private fun MessageList(state: AppState, vm: MailViewModel, list: LazyListState, onDelete: (Message) -> Unit) {
+    if (state.search != null) {
+        MessageRows(state, vm, list, onDelete)
+        return
+    }
+    var pulled by remember(list) { mutableStateOf(false) }
+    var wasLoading by remember(list) { mutableStateOf(state.loading) }
+    LaunchedEffect(state.loading) {
+        if (pulled && wasLoading && !state.loading) {
+            pulled = false
+            if (state.messages.isNotEmpty()) list.animateScrollToItem(0)
+        } else if (!state.loading) {
+            pulled = false
+        }
+        wasLoading = state.loading
+    }
+    PullToRefreshBox(
+        isRefreshing = pulled && state.loading,
+        onRefresh = {
+            if (!state.loading) {
+                pulled = true
+                vm.refresh()
+            }
+        },
+        modifier = Modifier.fillMaxSize(),
+    ) { MessageRows(state, vm, list, onDelete) }
+}
+
+@Composable
+private fun MessageRows(state: AppState, vm: MailViewModel, list: LazyListState, onDelete: (Message) -> Unit) {
     val haptics = LocalHapticFeedback.current
     // A batch can move the current key beyond LazyColumn's nearby-key lookup range.
     SideEffect {
@@ -374,6 +462,8 @@ private fun MessageList(state: AppState, vm: MailViewModel, list: LazyListState,
             }
         }
     }
+    val showRecipientAccount = state.accounts.size > 1 && state.selectedAccountId == null
+    val accountById = remember(state.accounts) { state.accounts.associateBy { it.id } }
     if (state.messages.isEmpty() && state.nextSearchPage == null) {
         Box(Modifier.fillMaxSize()) {
             when {
@@ -395,9 +485,44 @@ private fun MessageList(state: AppState, vm: MailViewModel, list: LazyListState,
             })
             Box(Modifier.pointerInput(message.id) { awaitPointerEventScope { while (true) { val event = awaitPointerEvent(); if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) { contextMenu = true; event.changes.forEach { it.consume() } } } } }) {
             SwipeToDismissBox(state = dismiss, backgroundContent = {
-                Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.secondaryContainer).padding(horizontal = 24.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { Icon(if (state.gestureRead == "star") Icons.Default.Star else Icons.Default.MarkEmailRead, "Read action"); Icon(if (state.gestureDelete == "star") Icons.Default.Star else Icons.Default.Delete, "Delete action") }
+                val direction = dismiss.dismissDirection
+                val deleting = direction == SwipeToDismissBoxValue.EndToStart && state.gestureDelete != "star"
+                val swipeBg = when {
+                    deleting -> MaterialTheme.colorScheme.errorContainer
+                    direction == SwipeToDismissBoxValue.StartToEnd && state.gestureRead != "star" -> MaterialTheme.colorScheme.primaryContainer
+                    direction != SwipeToDismissBoxValue.Settled -> MaterialTheme.colorScheme.tertiaryContainer
+                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                }
+                val swipeFg = when {
+                    deleting -> MaterialTheme.colorScheme.onErrorContainer
+                    direction == SwipeToDismissBoxValue.StartToEnd && state.gestureRead != "star" -> MaterialTheme.colorScheme.onPrimaryContainer
+                    direction != SwipeToDismissBoxValue.Settled -> MaterialTheme.colorScheme.onTertiaryContainer
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Row(
+                    Modifier.fillMaxSize().background(swipeBg).padding(horizontal = 24.dp),
+                    horizontalArrangement = when (direction) {
+                        SwipeToDismissBoxValue.EndToStart -> Arrangement.End
+                        SwipeToDismissBoxValue.StartToEnd -> Arrangement.Start
+                        else -> Arrangement.SpaceBetween
+                    },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (direction != SwipeToDismissBoxValue.EndToStart) {
+                        Icon(if (state.gestureRead == "star") Icons.Default.Star else Icons.Default.MarkEmailRead, "Read action", tint = swipeFg)
+                    }
+                    if (direction != SwipeToDismissBoxValue.StartToEnd) {
+                        Icon(if (state.gestureDelete == "star") Icons.Default.Star else Icons.Default.Delete, "Delete action", tint = swipeFg)
+                    }
+                }
             }, enableDismissFromStartToEnd = state.gestureRead != "none", enableDismissFromEndToStart = state.gestureDelete != "none") {
-                MessageRow(message, selected = state.selected?.id == message.id, onClick = { vm.select(message) }, onStar = { vm.star(message, !message.starred) })
+                MessageRow(
+                    message,
+                    selected = state.selected?.id == message.id,
+                    accountLabel = if (showRecipientAccount) accountById[message.accountId]?.email else null,
+                    onClick = { vm.select(message) },
+                    onStar = { vm.star(message, !message.starred) }
+                )
             }
             DropdownMenu(expanded = contextMenu, onDismissRequest = { contextMenu = false }) {
                 DropdownMenuItem(text = { Text("Open message") }, onClick = { contextMenu = false; vm.select(message) })
@@ -418,20 +543,48 @@ private fun MessageList(state: AppState, vm: MailViewModel, list: LazyListState,
 }
 
 @Composable
-private fun MessageRow(message: Message, selected: Boolean, onClick: () -> Unit, onStar: () -> Unit) {
+private fun MessageRow(message: Message, selected: Boolean, accountLabel: String? = null, onClick: () -> Unit, onStar: () -> Unit) {
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val bg = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
     val person = if (message.folder == "sent") message.to.joinToString(", ").ifBlank { "No recipients" } else message.fromName.ifBlank { message.fromAddress }
+    val avatarSeed = if (message.folder == "sent") person else message.fromAddress.ifBlank { person }
+    val (avatarBg, avatarFg) = senderAvatarColors(avatarSeed, isDark)
+    val dateLabel = remember(message.receivedAt) { formatMailListDate(message.receivedAt) }
     Surface(onClick = onClick, color = bg, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "${if (!message.read) "Unread, " else ""}$person, ${message.subject}, ${message.receivedAt}" }) {
-        Row(Modifier.padding(start = 16.dp, top = 14.dp, bottom = 14.dp, end = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Box(Modifier.size(40.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape), contentAlignment = Alignment.Center) { Text(person.take(1).uppercase(), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSecondaryContainer) }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box(Modifier.size(40.dp).background(avatarBg, CircleShape), contentAlignment = Alignment.Center) {
+                Text(person.take(1).uppercase(), style = MaterialTheme.typography.titleMedium, color = avatarFg)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!message.read) {
+                        Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
+                    }
                     Text(person, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, fontWeight = if (message.read) FontWeight.Normal else FontWeight.Bold)
-                    Spacer(Modifier.width(6.dp)); Text(message.receivedAt.take(10), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        dateLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (message.read) FontWeight.Normal else FontWeight.SemiBold,
+                        color = if (message.read) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
+                    )
                 }
                 Text(message.subject.ifBlank { "(No subject)" }, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, fontWeight = if (message.read) FontWeight.Normal else FontWeight.SemiBold)
                 Text(remember(message.text) { message.text.take(512).replace(Regex("\\s+"), " ").take(180) }, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (message.attachments.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.AttachFile, null, Modifier.size(14.dp)); Text(" ${message.attachments.size} attachment${if (message.attachments.size == 1) "" else "s"}", style = MaterialTheme.typography.labelSmall) }
+                if (!accountLabel.isNullOrBlank() || message.attachments.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!accountLabel.isNullOrBlank()) {
+                            Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.small) {
+                                Text(accountLabel, Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        if (message.attachments.isNotEmpty()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.AttachFile, null, Modifier.size(14.dp))
+                                Text(" ${message.attachments.size} attachment${if (message.attachments.size == 1) "" else "s"}", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
                 if (message.folder == "sent") Text(deliveryLabel(message.status), style = MaterialTheme.typography.labelSmall, color = if (message.status in listOf(3, 4, 8)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
             }
             IconButton(onStar, Modifier.size(48.dp)) { Icon(if (message.starred) Icons.Default.Star else Icons.Default.StarBorder, if (message.starred) "Remove star" else "Star message", tint = if (message.starred) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp)) }
