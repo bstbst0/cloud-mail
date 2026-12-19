@@ -1,0 +1,53 @@
+CREATE TABLE encrypted_entry (
+  owner TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  id TEXT NOT NULL,
+  payload BLOB NOT NULL,
+  PRIMARY KEY(owner, kind, id)
+);
+-- Android CursorWindow cannot return a multi-MiB row. Leave large encrypted
+-- entries in place and read those separately in a single transaction.
+entries:
+SELECT id, length(payload) AS byteCount,
+       CASE WHEN length(payload) <= :window THEN payload ELSE CAST('' AS BLOB) END AS payload
+FROM encrypted_entry WHERE owner = :owner AND kind = :kind ORDER BY id;
+messageSizes:
+SELECT id, length(payload) AS byteCount FROM encrypted_entry
+WHERE owner = ? AND kind = 'message' AND id > ? ORDER BY id LIMIT 128;
+messagePayloads:
+SELECT payload FROM encrypted_entry
+WHERE owner = ? AND kind = 'message' AND id BETWEEN ? AND ? ORDER BY id;
+entry:
+SELECT length(payload) AS byteCount,
+       CASE WHEN length(payload) <= :window THEN payload ELSE CAST('' AS BLOB) END AS payload
+FROM encrypted_entry WHERE owner = :owner AND kind = :kind AND id = :id;
+entryPart:
+SELECT length(payload) AS byteCount,
+       CAST(substr(payload, CAST(:start AS INTEGER), CAST(:window AS INTEGER)) AS BLOB) AS payload
+FROM encrypted_entry WHERE owner = :owner AND kind = :kind AND id = :id;
+mailboxRevision:
+SELECT payload FROM encrypted_entry WHERE owner = ? AND kind = 'revision' AND id = 'mail';
+-- Install a revision only if a legacy mailbox still exists. Never recreate a cleared owner.
+initializeLegacyRevision:
+INSERT OR IGNORE INTO encrypted_entry(owner, kind, id, payload)
+SELECT owner, 'revision', 'mail', randomblob(16) FROM encrypted_entry
+WHERE owner = ? AND kind = 'message' LIMIT 1;
+-- Reserve the SQLite writer before reading state that we are about to change.
+-- An existing token must stay valid until the mailbox really changes.
+reserveMailboxWrite:
+INSERT OR IGNORE INTO encrypted_entry(owner, kind, id, payload) VALUES (?, 'revision', 'mail', randomblob(16));
+entryIds:
+SELECT id FROM encrypted_entry WHERE owner = ? AND kind = ?;
+upsert:
+INSERT OR REPLACE INTO encrypted_entry(owner, kind, id, payload) VALUES (?, ?, ?, ?);
+-- An opaque invalidation token shared by foreground and background SQLite connections.
+markMailboxChanged:
+INSERT OR REPLACE INTO encrypted_entry(owner, kind, id, payload) VALUES (?, 'revision', 'mail', randomblob(16));
+remove:
+DELETE FROM encrypted_entry WHERE owner = ? AND kind = ? AND id = ?;
+clearKind:
+DELETE FROM encrypted_entry WHERE owner = ? AND kind = ?;
+clearMessagesExcept:
+DELETE FROM encrypted_entry WHERE owner = ? AND kind = 'message' AND id NOT IN :preserved;
+clearOwner:
+DELETE FROM encrypted_entry WHERE owner = ?;

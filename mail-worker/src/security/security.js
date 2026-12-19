@@ -8,20 +8,20 @@ import permService from '../service/perm-service';
 import { t } from '../i18n/i18n'
 import app from '../hono/hono';
 
-const exclude = [
-	'/login',
-	'/register',
-	'/file',
-	'/setting/websiteConfig',
-	'/webhooks',
-	'/init',
-	'/public/genToken',
-	'/oauth',
-	'/passkey/login',
-	'/telegram'
-];
+// Public routes are exact method/path matches; no authentication prefix exemptions.
+const publicRoute = (method, path) =>
+ (method === 'POST' && ['/login','/register','/public/genToken','/webhooks','/passkey/login/options','/passkey/login/verify','/app/v1/login'].includes(path)) ||
+ (method === 'GET' && path === '/setting/websiteConfig') ||
+ (method === 'GET' && /^\/init\/[^/]+$/.test(path)) ||
+ (method === 'GET' && /^\/oauth\/[^/]+\/authorize$/.test(path)) ||
+ (method === 'POST' && /^\/oauth\/[^/]+\/callback$/.test(path)) ||
+ (method === 'GET' && /^\/telegram\/getEmail\/[^/]+$/.test(path));
 
+const draftsPath = '/app/v1/drafts';
+const releaseSendPath = '/app/v1/send/release';
 const requirePerms = [
+	draftsPath,
+	releaseSendPath,
 	'/email/send',
 	'/email/delete',
 	'/account/list',
@@ -63,9 +63,9 @@ const requirePerms = [
 
 const premKey = {
 	'email:delete': ['/email/delete'],
-	'email:send': ['/email/send'],
+	'email:send': ['/email/send', draftsPath, releaseSendPath],
 	'account:add': ['/account/add'],
-	'account:query': ['/account/list'],
+	'account:query': ['/account/list', draftsPath],
 	'account:delete': ['/account/delete'],
 	'my:delete': ['/my/delete'],
 	'role:add': ['/role/add'],
@@ -89,23 +89,26 @@ const premKey = {
 	'reg-key:delete': ['/regKey/delete', '/regKey/clearNotUse'],
 };
 
+async function checkPermissions(c, path, user) {
+	const route = path.startsWith(draftsPath + '/') ? draftsPath : path;
+	if (!requirePerms.includes(route)) return;
+	if (!c.env.admin || user.email !== c.env.admin) {
+		const keys = await permService.userPermKeys(c, user.userId);
+		const allowed = route === draftsPath
+			? Object.entries(premKey).every(([key, routes]) => !routes.includes(route) || keys.includes(key))
+			: permKeyToPaths(keys).includes(route);
+		if (!allowed) throw new BizError(t('unauthorized'), 403);
+	}
+	if (route === draftsPath) c.set('draftAccess', true);
+}
+
 app.use('*', async (c, next) => {
 
 	const path = c.req.path;
 
-	if (path.startsWith('/test')) {
-		return await next();
-	}
+	if (publicRoute(c.req.method, path)) return next();
 
-	const index = exclude.findIndex(item => {
-		return path.startsWith(item);
-	});
-
-	if (index > -1) {
-		return await next();
-	}
-
-	if (path.startsWith('/public')) {
+	if (path.startsWith('/public/')) {
 
 		const userPublicToken = await c.env.kv.get(KvConst.PUBLIC_KEY);
 		const publicToken = c.req.header(constant.TOKEN_HEADER);
@@ -125,6 +128,16 @@ app.use('*', async (c, next) => {
 	}
 
 	const { userId, token } = result;
+ if (result.scope === 'app-v1') {
+  const session = await c.env.db.prepare('SELECT s.user_id,u.email,u.type,u.is_del,u.status FROM app_session s JOIN user u ON u.user_id=s.user_id WHERE s.token=? AND s.user_id=? AND s.expires_at>?').bind(token,userId,Math.floor(Date.now()/1000)).first();
+  if (!session || session.is_del || session.status) throw new BizError(t('authExpired'),401);
+  c.set('user',{userId:session.user_id,email:session.email,type:session.type});
+  c.set('appSessionToken', token);
+  // Apply the same legacy role gates when app sessions call existing routes.
+  await checkPermissions(c, path, c.get('user'));
+  return next();
+ }
+ if (result.scope) throw new BizError(t('authExpired'),401);
 	const authInfo = await c.env.kv.get(KvConst.AUTH_INFO + userId, { type: 'json' });
 
 	if (!authInfo) {
@@ -135,25 +148,7 @@ app.use('*', async (c, next) => {
 		throw new BizError(t('authExpired'), 401);
 	}
 
-	const permIndex = requirePerms.findIndex(item => {
-		return path.startsWith(item);
-	});
-
-	if (permIndex > -1) {
-
-		const permKeys = await permService.userPermKeys(c, authInfo.user.userId);
-
-		const userPaths = permKeyToPaths(permKeys);
-
-		const userPermIndex = userPaths.findIndex(item => {
-			return path.startsWith(item);
-		});
-
-		if (userPermIndex === -1 && authInfo.user.email !== c.env.admin) {
-			throw new BizError(t('unauthorized'), 403);
-		}
-
-	}
+	await checkPermissions(c, path, authInfo.user);
 
 	const refreshTime = dayjs(authInfo.refreshTime).startOf('day');
 	const nowTime = dayjs().startOf('day')

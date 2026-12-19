@@ -33,9 +33,9 @@
             <span class="send-email">&lt;{{ form.sendEmail }}&gt;</span>
           </div>
         </div>
-        <div @click="close" style="cursor: pointer;">
+        <button type="button" class="close-composer" :aria-label="t('closeComposer')" @click="close">
           <Icon icon="material-symbols-light:close-rounded" width="22" height="22"/>
-        </div>
+        </button>
       </div>
       <div class="container">
         <el-input-tag  @add-tag="addTagChange" tag-type="primary" @input="inputChange" size="default" v-model="form.receiveEmail" >
@@ -69,26 +69,34 @@
         <el-input v-model="form.subject" :placeholder="t('subject')" />
         <tinyEditor :def-value="defValue" ref="editor" @change="change" @focus="focusChange" />
         <div class="button-item">
-          <div class="att-add" @click="chooseFile">
+          <input ref="attachmentInput" type="file" multiple hidden @change="addAttachments" />
+          <button class="att-add" type="button" :aria-label="t('addAttachments')" :title="t('addAttachments')"
+                  :disabled="!!readingAttachments" @click="attachmentInput.click()">
             <Icon icon="iconamoon:attachment-fill" width="24" height="24"/>
-          </div>
-          <div class="att-clear" @click="clearContent">
+          </button>
+          <button class="att-clear" type="button" :aria-label="t('clear')" @click="clearContent">
             <Icon icon="icon-park-outline:clear-format" width="24" height="24 "/>
-          </div>
+          </button>
           <div class="att-list">
             <div class="att-item" v-for="(item,index) in form.attachments" :key="index">
               <Icon v-bind="getIconByName(item.filename)"/>
-              <span class="att-filename">{{ item.filename }}</span>
+              <bdi class="att-filename" :title="item.filename">{{ item.filename }}</bdi>
               <span class="att-size">{{ formatBytes(item.size) }}</span>
-              <Icon style="cursor: pointer;" icon="material-symbols-light:close-rounded" @click="delAtt(index)"
-                    width="22" height="22"/>
+              <button type="button" :aria-label="t('removeAttachment', { name: item.filename })" @click="delAtt(index)">
+                <Icon icon="material-symbols-light:close-rounded" width="22" height="22"/>
+              </button>
             </div>
           </div>
           <div>
-            <el-button type="primary" @click="sendEmail" v-if="form.sendType === 'reply'">{{ $t('reply') }}</el-button>
-            <el-button type="primary" @click="sendEmail" v-else-if="form.sendType === 'forward'">{{ $t('forward') }}</el-button>
-            <el-button type="primary" @click="sendEmail" v-else>{{ $t('send') }}</el-button>
+            <el-button type="primary" :disabled="!!readingAttachments" @click="sendEmail">
+              {{ $t(['reply', 'forward'].includes(form.sendType) ? form.sendType : 'send') }}
+            </el-button>
           </div>
+          <div v-if="readingAttachments" class="att-feedback">
+            <span role="status">{{ t('readingAttachments') }}</span>
+            <button type="button" @click="cancelReading">{{ t('cancel') }}</button>
+          </div>
+          <p v-else-if="attachmentError" class="att-feedback" role="alert">{{ t(attachmentError) }}</p>
         </div>
       </div>
     </div>
@@ -117,7 +125,7 @@
 </template>
 <script setup>
 import tinyEditor from '@/components/tiny-editor/index.vue'
-import {h, nextTick, onMounted, onUnmounted, reactive, ref, toRaw, computed} from "vue";
+import {h, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, toRaw, computed} from "vue";
 import {accountList as fetchAccountList} from "@/request/account.js";
 import {Icon} from "@iconify/vue";
 import {useUserStore} from "@/store/user.js";
@@ -128,7 +136,7 @@ import {useEmailStore} from "@/store/email.js";
 import {fileToBase64, formatBytes} from "@/utils/file-utils.js";
 import {getIconByName} from "@/utils/icon-utils.js";
 import sendPercent from "@/components/send-percent/index.vue"
-import {toOssDomain} from "@/utils/convert.js";
+import {safeMailHtml, escapeMailText} from "@/utils/mail-html.js";
 import {formatDetailDate} from "@/utils/day.js";
 import {useSettingStore} from "@/store/setting.js";
 import {userDraftStore} from "@/store/draft.js";
@@ -160,6 +168,9 @@ let percentMessage = null
 let sending = false
 const defValue = ref('')
 const contactsTabRef = ref({})
+const attachmentInput = ref(null)
+const readingAttachments = shallowRef(null)
+const attachmentError = ref('')
 const showContacts = ref(false)
 const mySelect = ref()
 let selectStatus = false
@@ -290,32 +301,50 @@ function clearContent() {
 
 function delAtt(index) {
   form.attachments.splice(index, 1);
+  attachmentError.value = ''
 }
 
-function chooseFile() {
-  const doc = document.createElement("input")
-  doc.setAttribute("type", "file")
-  doc.multiple = true;
-  doc.click()
-  doc.onchange = async (e) => {
+function cancelReading() {
+  readingAttachments.value?.abort()
+  readingAttachments.value = null
+  attachmentError.value = ''
+}
 
-    const fileList = e.target.files;
+async function addAttachments(event) {
+  const files = Array.from(event.target.files)
+  event.target.value = ''
+  if (!files.length || readingAttachments.value) return
+  // Match the legacy send route's base64 length accounting before reading files.
+  const used = form.attachments.reduce((sum, item) => sum + item.content.length * 3 / 4, 0)
+  const bytes = files.reduce((sum, file) => sum + Math.ceil(file.size / 3) * 3, used)
+  if (files.length + form.attachments.length > 10 || bytes > 20 * 1024 * 1024) {
+    attachmentError.value = 'attachmentSelectionLimit'
+    return
+  }
+  if (files.some(file => !file.name || file.name.length > 255 || /[\\/\x00-\x1f\x7f]/.test(file.name))) {
+    attachmentError.value = 'attachmentNameError'
+    return
+  }
 
-    for (const file of fileList) {
-
-      const size = file.size
-      const filename = file.name
-      const contentType = file.type
-
-      const content = await fileToBase64(file)
-      form.attachments.push({content, filename, size, contentType})
-
+  const controller = new AbortController()
+  readingAttachments.value = controller
+  attachmentError.value = ''
+  try {
+    const selected = []
+    for (const file of files) {
+      const content = await fileToBase64(file, false, controller.signal)
+      selected.push({content, filename: file.name, size: file.size, contentType: file.type})
     }
-
+    if (!controller.signal.aborted) form.attachments.push(...selected)
+  } catch {
+    if (!controller.signal.aborted) attachmentError.value = 'attachmentReadError'
+  } finally {
+    if (readingAttachments.value === controller) readingAttachments.value = null
   }
 }
 
 async function sendEmail() {
+  if (readingAttachments.value) return
 
   if (form.receiveEmail.length === 0) {
     ElMessage({
@@ -401,7 +430,7 @@ async function sendEmail() {
       form.subject = ''
       form.content = ''
       form.receiveEmail = []
-      draftStore.setDraft = {...toRaw(form)}
+      draftStore.setDraft = {...toRaw(form), attachments: []}
     }
 
     show.value = false
@@ -436,6 +465,7 @@ function addRecipientRecord() {
 }
 
 function resetForm() {
+  cancelReading()
   form.receiveEmail = []
   form.subject = ''
   form.content = ''
@@ -472,7 +502,7 @@ function openForward(email) {
 
   setTimeout(() => {
     defValue.value = `
-      ${formatImage(email.content) || `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${email.text}</pre>`}
+      ${formatImage(email.content) || `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${escapeMailText(email.text)}</pre>`}
     `
     open()
 
@@ -508,11 +538,11 @@ function openReply(email) {
     <div></div>
     <div>
     <br>
-        ${formatDetailDate(email.createTime)} ${email.name} &lt${email.sendEmail}&gt ${t('wrote')}:
+        ${formatDetailDate(email.createTime)} ${escapeMailText(email.name)} &lt;${escapeMailText(email.sendEmail)}&gt; ${t('wrote')}:
     </div>
     <blockquote class="mceNonEditable" style="margin: 0 0 0 0.8ex;border-left: 1px solid rgb(204,204,204);padding-left: 1ex;">
       <articl>
-          ${formatImage(email.content) || `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${email.text}</pre>`}
+          ${formatImage(email.content) || `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${escapeMailText(email.text)}</pre>`}
       </article>
     </blockquote>`
     open()
@@ -528,9 +558,7 @@ function openReply(email) {
 }
 
 function formatImage(content) {
-  content = content || '';
-  const domain = settingStore.settings.r2Domain;
-  return content.replace(/{{domain}}/g, toOssDomain(domain) + '/');
+  return safeMailHtml(content || '');
 }
 
 function changeSender(acc) {
@@ -561,6 +589,7 @@ function open() {
 }
 
 function openDraft(draft) {
+  cancelReading()
   Object.assign(form, {...draft})
   defValue.value = ''
   setTimeout(() => defValue.value = form.content)
@@ -569,7 +598,7 @@ function openDraft(draft) {
 }
 
 const handleKeyDown = (event) => {
-  if (event.key === 'Escape') {
+  if (show.value && event.key === 'Escape') {
     close()
   }
 };
@@ -579,10 +608,12 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  cancelReading()
   window.removeEventListener('keydown', handleKeyDown);
 });
 
 function close() {
+  cancelReading()
 
   if (selectStatus) openSelect();
 
@@ -597,7 +628,7 @@ function close() {
     return;
   }
 
-  if (!(form.content || form.subject || form.receiveEmail.length > 0)) {
+  if (!(form.content || form.subject || form.receiveEmail.length || form.attachments.length)) {
     show.value = false
     resetForm()
     return;
@@ -610,7 +641,7 @@ function close() {
     if (backReply.sendType === 'forward' && form.receiveEmail.length === 0) {
       receiveFlag = true;
     }
-    if (subjectFlag && contentFlag && receiveFlag) {
+    if (subjectFlag && contentFlag && receiveFlag && !form.attachments.length) {
       resetForm();
       close()
       return;
@@ -719,6 +750,19 @@ function close() {
       justify-content: space-between;
       margin-bottom: 10px;
 
+      .close-composer {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 32px;
+        min-height: 32px;
+        color: inherit;
+        cursor: pointer;
+        &:focus-visible {
+          outline: 2px solid var(--md-sys-color-primary);
+        }
+      }
+
       .title-left {
         align-items: center;
         display: flex;
@@ -794,34 +838,68 @@ function close() {
 
       .button-item {
         display: grid;
-        grid-template-columns: auto auto 1fr auto;
+        grid-template-columns: auto auto minmax(0, 1fr) auto;
 
-        .att-add {
+        button:not(.el-button) {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          align-self: center;
+          min-width: 32px;
+          min-height: 32px;
+          color: inherit;
           cursor: pointer;
+          &:focus-visible {
+            outline: 2px solid var(--md-sys-color-primary);
+            outline-offset: 1px;
+          }
+          &:disabled {
+            opacity: .6;
+            cursor: wait;
+          }
         }
 
         .att-clear {
-          cursor: pointer;
-          margin-left: 10px;
+          margin-left: 4px;
+        }
+
+        .att-feedback {
+          grid-column: 1 / -1;
+          margin-top: 8px;
+          button {
+            margin-left: 8px;
+            color: var(--md-sys-color-primary);
+          }
+          &[role=alert] {
+            color: var(--md-sys-color-error);
+          }
         }
 
         .att-list {
           display: grid;
           gap: 5px;
-          grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+          grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr));
           padding-left: 10px;
           padding-right: 10px;
           max-height: 110px;
           overflow-y: auto;
-          @media (max-width: 450px) {
-            grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+          @media (max-width: 600px) {
+            grid-column: 1 / -1;
+            grid-row: 2;
+            padding: 0;
+            margin-top: 6px;
+            & + div {
+              grid-column: 4;
+              grid-row: 1;
+            }
           }
 
           .att-item {
             display: grid;
-            grid-template-columns: auto 1fr auto auto;
+            grid-template-columns: auto minmax(0, 1fr) auto auto;
+            align-items: center;
             gap: 8px;
-            height: 36px;
+            min-height: 40px;
             font-size: 14px;
             padding: 6px 8px;
             background: var(--md-sys-color-surface-container);
